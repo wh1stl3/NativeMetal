@@ -10977,16 +10977,34 @@ fn batch_commit_impl(
                         || taken_plan.has_depth_pass(),
                         |p| p.telemetry.depth_pass_count > 0,
                     );
+                    // A750: 12 MiB / 8 active slots. A740: 6 MiB / 12 active slots.
+                    // A6xx (A650): +4096 tail page reserved exclusively for mandatory *_TS event writes.
+                    let is_a750 = d.chip_id == native_metal_schema::ADRENO750_CHIP_ID;
+                    let want_min_sz: u32 = if has_depth_rp {
+                        if is_a750 {
+                            12 * 1024 * 1024
+                        } else if is_a6xx {
+                            6 * 1024 * 1024 + 4096
+                        } else {
+                            6 * 1024 * 1024
+                        }
+                    } else if is_a6xx {
+                        4096
+                    } else {
+                        0
+                    };
                     let need_alloc = match g.lrz_scratch_bo {
-                        Some((saved_gen, _, va, sz)) if saved_gen == as_gen && va != 0 && sz > 0 => {
-                            if has_depth_rp {
+                        Some((saved_gen, _, va, sz))
+                            if saved_gen == as_gen && va != 0 && sz > 0 && sz >= want_min_sz =>
+                        {
+                            if has_depth_rp || is_a6xx {
                                 g.lrz_last_used = Some(std::time::Instant::now());
                             }
                             lrz_va = va;
                             lrz_bytes = sz;
                             false
                         }
-                        _ => has_depth_rp,
+                        _ => want_min_sz > 0,
                     };
                     if need_alloc {
                         if let Some((_, old_tok, _, _)) = g.lrz_scratch_bo.take() {
@@ -10998,14 +11016,7 @@ fn batch_commit_impl(
                             }
                             g.lrz_last_used = None;
                         }
-                        // A750: 12 MiB / 8 active slots = 1.5 MiB per LRZ slot (fits 4K 3840x2160
-                        // and 4096x4096 shadow maps). A740: 6 MiB / 12 active slots = 512 KiB/slot.
-                        let is_a750 = d.chip_id == native_metal_schema::ADRENO750_CHIP_ID;
-                        let lrz_scratch_bytes_cfg: u64 = if is_a750 {
-                            12 * 1024 * 1024
-                        } else {
-                            6 * 1024 * 1024
-                        };
+                        let lrz_scratch_bytes_cfg: u64 = want_min_sz as u64;
                         let req = ResourceAllocRequest {
                             kind: ResourceKind::Buffer as u16,
                             size_bytes: lrz_scratch_bytes_cfg,
