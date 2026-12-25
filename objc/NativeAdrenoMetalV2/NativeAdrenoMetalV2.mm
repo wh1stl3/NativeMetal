@@ -154,6 +154,25 @@ static inline kern_return_t nm_v2_mach_vm_region_recurse(vm_map_read_t target_ta
 #include <vector>
 
 #include "NativeMetalV2FFI.h"
+
+#include "native_metal/resource_contract.h"
+#if !TARGET_OS_OSX
+// iPadOS 17.7.11 QuartzCore requests Apple extended-range 10-bit XR formats (550..556)
+// when building render pipelines; keep upstream Rust FFI strict for macOS unit tests.
+static inline uint16_t nm_v2_map_mtl_pixel_format_ios_compat(uint64_t mtlFmt) {
+    const uint16_t mapped = nm_v2_map_mtl_pixel_format(mtlFmt);
+    if (mapped != NM_FMT_NONE) return mapped;
+    switch (mtlFmt) {
+        case 550: case 551: case 554: case 555: case 556:
+            return NM_FMT_BGR10A2_UNORM;
+        case 552: case 553:
+            return NM_FMT_RGBA16_UNORM;
+        default:
+            return NM_FMT_NONE;
+    }
+}
+#define nm_v2_map_mtl_pixel_format(fmt) nm_v2_map_mtl_pixel_format_ios_compat(fmt)
+#endif
 #include "NativeMetalXR10.h"
 #include "native_metal/command_batch.h"
 #include "native_metal/resource_contract.h"
