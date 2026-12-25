@@ -1615,9 +1615,10 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
         let flag_len = (u.flag_total_bytes as usize).min(total_len);
         if !ptr.is_null() && flag_len > 0 {
             unsafe {
+                let fill = if self.is_a650() { 0xFF } else { metal_plan::ADRENO740_UBWC_UNCOMPRESSED_BYTE };
                 core::ptr::write_bytes(
                     ptr,
-                    metal_plan::ADRENO740_UBWC_UNCOMPRESSED_BYTE,
+                    fill,
                     flag_len,
                 );
                 if total_len > flag_len {
@@ -1690,9 +1691,10 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
         if !ptr.is_null() && flag_len > 0 {
             let sub_ptr = unsafe { ptr.add(byte_offset as usize) };
             unsafe {
+                let fill = if self.is_a650() { 0xFF } else { metal_plan::ADRENO740_UBWC_UNCOMPRESSED_BYTE };
                 core::ptr::write_bytes(
                     sub_ptr,
-                    metal_plan::ADRENO740_UBWC_UNCOMPRESSED_BYTE,
+                    fill,
                     flag_len,
                 );
             }
@@ -1965,6 +1967,7 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
             is_ubwc: req.layout == native_metal_schema::ImageLayout::Ubwc4 as u16,
             no_cpu_map,
             ubwc_flag_bytes,
+            ubwc_flag_fill: if self.is_a650() { 0xFF } else { metal_plan::ADRENO740_UBWC_UNCOMPRESSED_BYTE },
         })
     }
 
@@ -4249,6 +4252,7 @@ pub struct PreparedOwnedBoAlloc {
     pub is_ubwc: bool,
     pub no_cpu_map: bool,
     pub ubwc_flag_bytes: usize,
+    pub ubwc_flag_fill: u8,
 }
 
 unsafe impl Send for PreparedOwnedBoAlloc {}
@@ -4389,7 +4393,7 @@ pub fn execute_prepared_owned_alloc_tunnel_raw(
             unsafe {
                 core::ptr::write_bytes(
                     cpu_ptr,
-                    metal_plan::ADRENO740_UBWC_UNCOMPRESSED_BYTE,
+                    prep.ubwc_flag_fill,
                     prep.ubwc_flag_bytes,
                 );
             }
@@ -5406,9 +5410,10 @@ impl<T: XnuAdrenoTransport> GpuBackendPrimitives for XnuAdrenoBackend<T> {
                         let flag_len = (u.flag_total_bytes as usize).min(aligned_sz as usize);
                         if !ptr.is_null() && flag_len > 0 {
                             unsafe {
+                                let fill = if self.is_a650() { 0xFF } else { metal_plan::ADRENO740_UBWC_UNCOMPRESSED_BYTE };
                                 core::ptr::write_bytes(
                                     ptr,
-                                    metal_plan::ADRENO740_UBWC_UNCOMPRESSED_BYTE,
+                                    fill,
                                     flag_len,
                                 );
                             }

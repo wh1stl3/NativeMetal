@@ -1287,6 +1287,7 @@ static inline BOOL nm_v2_cpu_accessible_storage(MTLStorageMode mode) {
 // use direct CPU linear replaceRegion:/getBytes: instead of unordered cross-queue _internalUploadQueue A2D
 // blits over shared 64x16 UBWC tiles (while Private/Memoryless RTs keep UBWC 4.0 ON), and ON on A750.
 static inline BOOL nm_v2_shared_rt_ubwc_allowed(uint32_t chipId) {
+    if (chipId == NM_ADRENO650_CHIP_ID) return NO;
     const char *e = getenv("NATIVE_METAL_DISABLE_SHARED_RT_UBWC");
     if (e != nullptr && e[0] != '\0') {
         return (strcmp(e, "0") == 0) ? YES : NO;
@@ -2378,6 +2379,20 @@ static inline int nm_v2_dpu_ubwc_scanout_mode(NmV2Device *dev) {
                 val = 0;
             }
         }
+    }
+    if (val == 0) {
+        static int sBootUbwc = -1;
+        if (sBootUbwc < 0) {
+            char args[1024] = {};
+            size_t alen = sizeof(args) - 1;
+            if (sysctlbyname("kern.bootargs", args, &alen, nullptr, 0) == 0 &&
+                (strstr(args, "dpu-ubwc=2") != nullptr || strstr(args, "dpu-ubwc=1") != nullptr)) {
+                sBootUbwc = 2;
+            } else {
+                sBootUbwc = 0;
+            }
+        }
+        val = sBootUbwc;
     }
     const int clamped = (val >= 0 && val <= 2) ? val : 0;
     sCachedMode.store(clamped, std::memory_order_relaxed);
@@ -12818,6 +12833,7 @@ static std::unordered_map<std::string, NMV2ProfAgg> &nm_v2_prof_map(void) {
     NSMutableArray<MTLCommandBufferHandler> *_scheduledHandlers;
     std::vector<MTLCommandBufferHandler> _completedHandlers;
     NSMutableArray<NMV2PendingPresent *> *_presentedDrawables;
+    NMV2Texture *_wsSnapMirrorTex;
     NSMutableArray<NMV2Texture *> *_pendingGpuRotPresentTextures;
     NSMutableArray<NMV2PendingEventOp *> *_pendingEventWaits;
     NSMutableArray<NMV2PendingEventOp *> *_pendingEventSignals;
@@ -17515,7 +17531,8 @@ static void nm_v2_decode_pvrtc1_rgba8(const uint8_t *src, uint32_t width, uint32
                                    _gpuRotPhysView.token_kind, _gpuRotPhysView.token_flags);
             _gpuRotPhysView = NmV2ResourceInfo{};
         }
-        if (_retiredWsLinearRes.token_id != 0 && _retiredWsLinearRes.token_id != _res.token_id) {
+        if (_retiredWsLinearRes.token_id != 0 && _retiredWsLinearRes.token_id != _res.token_id &&
+            (!_retiredWsLinearRoot || _retiredWsLinearRes.token_id != _retiredWsLinearRoot->_res.token_id)) {
             nm_v2_resource_destroy(dev, _retiredWsLinearRes.token_id, _retiredWsLinearRes.token_generation,
                                    _retiredWsLinearRes.token_kind, _retiredWsLinearRes.token_flags);
             _retiredWsLinearRes = {};
@@ -24468,6 +24485,85 @@ static constexpr NSUInteger kNMV2QueueOqScratchMaxIdle = 8u;
     if (!cb) return;
     [cb _emitPendingGpuRotPresents];
     [cb _runCommitTimeUboCopies];
+    {
+        NMV2Texture *snapBase = cb->_wsSnapMirrorTex;
+        cb->_wsSnapMirrorTex = nil;
+        if (snapBase && cb->_batch && !cb->_inRenderPass &&
+            snapBase->_layout == NM_LAYOUT_UBWC_4 && snapBase->_iosurfaceRoot) {
+            NMV2DeviceState *dSt = nm_v2_state(snapBase->_device);
+            if (dSt && dSt->_dev) {
+                if (snapBase->_retiredWsLinearRes.token_id == 0ULL &&
+                    snapBase->_iosurfaceRoot->_ubwcAnchorSurface != nullptr) {
+                    IOSurfaceRef anc = snapBase->_iosurfaceRoot->_ubwcAnchorSurface;
+                    const uint32_t ancId = IOSurfaceGetID(anc);
+                    const uint32_t aw = (uint32_t)IOSurfaceGetWidth(anc);
+                    const uint32_t ah = (uint32_t)IOSurfaceGetHeight(anc);
+                    const uint32_t abpr = (uint32_t)IOSurfaceGetBytesPerRow(anc);
+                    const size_t aalloc = IOSurfaceGetAllocSize(anc);
+                    if (ancId != 0u && aw > 0u && ah > 0u && abpr >= aw * 4u && aalloc > 0u &&
+                        IOSurfaceLock(anc, kIOSurfaceLockReadOnly, nullptr) == kIOReturnSuccess) {
+                        void *abase = IOSurfaceGetBaseAddress(anc);
+                        IOSurfaceUnlock(anc, kIOSurfaceLockReadOnly, nullptr);
+                        const uint64_t aaddr = (uint64_t)(uintptr_t)abase;
+                        if (aaddr != 0ULL && (aaddr & 4095ULL) == 0ULL) {
+                            const uint64_t apin = ((uint64_t)aalloc + 4095ULL) & ~4095ULL;
+                            int32_t ancRc = NM_V2_OK;
+                            const uint16_t aFmt = snapBase->_nmPixelFormat
+                                ? snapBase->_nmPixelFormat : nm_v2_map_mtl_pixel_format((uint64_t)snapBase->_desc.pixelFormat);
+                            NMV2IoSurfaceRoot *ancRoot = [dSt _acquireIoSurfaceRootForDevice:snapBase->_device
+                                                                                   iosurface:anc
+                                                                             pageAlignedBase:aaddr
+                                                                               totalPinBytes:apin
+                                                                                 iosurfaceId:ancId
+                                                                                 pixelFormat:aFmt
+                                                                                       width:aw
+                                                                                      height:ah
+                                                                                 strideBytes:abpr
+                                                                             wantGpuReadOnly:NO
+                                                                                   wantUbwc4:NO
+                                                                                       outRc:&ancRc
+                                                                            outAliasConflict:nullptr];
+                            if (ancRoot && ancRoot->_res.token_id != 0ULL &&
+                                ancRoot->_res.token_id != snapBase->_res.token_id) {
+                                NmV2ResourceInfo ancView{};
+                                if (nm_v2_resource_create_view_with_layout(
+                                        dSt->_dev, ancRoot->_res.token_id, ancRoot->_res.token_generation,
+                                        ancRoot->_res.token_kind, ancRoot->_res.token_flags,
+                                        NM_RES_EXTERNAL_IOSURFACE, NM_LAYOUT_LINEAR,
+                                        0ULL, ancRoot->_res.size_bytes, aFmt, aw, ah, abpr, &ancView) == NM_V2_OK) {
+                                    snapBase->_retiredWsLinearRoot = ancRoot;
+                                    snapBase->_retiredWsLinearRes = ancView;
+                                } else {
+                                    [dSt _releaseIoSurfaceRoot:ancRoot];
+                                }
+                            }
+                        }
+                    }
+                }
+                if (snapBase->_retiredWsLinearRes.token_id != 0ULL &&
+                    snapBase->_retiredWsLinearRes.token_id != snapBase->_res.token_id) {
+                    const NmV2ResourceInfo &linDst = snapBase->_retiredWsLinearRes;
+                    const int32_t dpuqRc = nm_v2_resource_pair_ubwc_companion(
+                        dSt->_dev,
+                        linDst.token_id, linDst.token_generation,
+                        linDst.token_kind, linDst.token_flags,
+                        0ULL, 0u, 0u, 0u, 0u, 0u, 0u, 0u);
+                    if (dpuqRc != NM_V2_OK) {
+                        const int32_t bRc = nm_v2_batch_barrier(cb->_batch, 1u, 1u);
+                        if (bRc == NM_V2_OK) {
+                            (void)nm_v2_batch_blit_copy_texture(
+                                cb->_batch,
+                                snapBase->_res.token_id, snapBase->_res.token_generation,
+                                snapBase->_res.token_kind, snapBase->_res.token_flags,
+                                linDst.token_id, linDst.token_generation,
+                                linDst.token_kind, linDst.token_flags,
+                                uint32_t(snapBase->_desc.width), uint32_t(snapBase->_desc.height));
+                        }
+                    }
+                }
+            }
+        }
+    }
     NSArray<NMV2ResidencySet *> *queueSets = nil;
     NMV2_LOCK(self) {
         if (_residencySets.count > 0) queueSets = [_residencySets copy];
@@ -29392,6 +29488,15 @@ static void nm_v2_copy_promoted_linear_to_ubwc(NMV2CommandBuffer *cb,
             nm_v2_try_promote_ws_ubwc_texture(tex, (uint64_t)(uintptr_t)self, "ren", false, &createdNewComp);
             if (createdNewComp && att.loadAction == MTLLoadActionLoad && baseTex->_layout == NM_LAYOUT_UBWC_4) {
                 nm_v2_copy_promoted_linear_to_ubwc(self, baseTex, prevLinear, prevRange);
+            }
+        }
+        if (i == 0u && att.level == 0u && att.slice == 0u) {
+            NMV2Texture *mBase = tex;
+            while (mBase->_parentTexture) mBase = mBase->_parentTexture;
+            if (mBase->_layout == NM_LAYOUT_UBWC_4 && mBase->_iosurfaceRoot &&
+                (mBase->_retiredWsLinearRes.token_id != 0ULL ||
+                 mBase->_iosurfaceRoot->_ubwcAnchorSurface != nullptr)) {
+                _wsSnapMirrorTex = mBase;
             }
         }
         const BOOL is3dAtt = (tex->_descPodValid && tex->_cachedTexType == MTLTextureType3D);
@@ -39647,7 +39752,35 @@ static inline Class nm_v2_device_superclass(void) {
 - (void)setQosLevel:(NSUInteger)level { (void)level; }
 - (NSString *)familyName {
     NMV2DeviceState *st = nm_v2_state(self);
+    if (st && st->_devInfo.chip_id == NM_ADRENO650_CHIP_ID) return @"Adreno650";
     return (st && st->_devInfo.chip_id == NM_ADRENO750_CHIP_ID) ? @"Adreno750" : @"Adreno740";
+}
+static inline BOOL nm_v2_caller_is_renderbox(const void *retAddr) {
+    static int sWidgetProc = -1;
+    if (sWidgetProc < 0) {
+        const char *prog = getprogname();
+        sWidgetProc = (prog && (strcmp(prog, "chronod") == 0 ||
+                                strstr(prog, "Widget") != nullptr ||
+                                strstr(prog, "Today") != nullptr)) ? 1 : 0;
+    }
+    if (sWidgetProc == 1) return YES;
+    Dl_info info{};
+    if (retAddr && dladdr(retAddr, &info) && info.dli_fname &&
+        (strstr(info.dli_fname, "/RenderBox.framework/") != nullptr ||
+         strstr(info.dli_fname, "/WidgetKit.framework/") != nullptr)) {
+        return YES;
+    }
+    void *frames[4] = {};
+    int n = backtrace(frames, 4);
+    for (int i = 0; i < n; ++i) {
+        Dl_info finfo{};
+        if (frames[i] && dladdr(frames[i], &finfo) && finfo.dli_fname &&
+            (strstr(finfo.dli_fname, "/RenderBox.framework/") != nullptr ||
+             strstr(finfo.dli_fname, "/WidgetKit.framework/") != nullptr)) {
+            return YES;
+        }
+    }
+    return NO;
 }
 - (BOOL)supportsFeatureSet:(NSUInteger)featureSet {
 #if TARGET_OS_OSX
@@ -39659,6 +39792,10 @@ static inline Class nm_v2_device_superclass(void) {
     // shaders/imageblocks). Default YES on Adreno 750 and iOS/iPadOS; default NO on macOS
     // Adreno 740 (opt-in via NATIVE_METAL_DISABLE_IOS_FEATURE_SETS=0 or
     // NATIVE_METAL_ENABLE_IOS_FEATURE_SETS=1).
+    if ((featureSet <= 10 || (featureSet >= 12 && featureSet <= 14)) &&
+        nm_v2_caller_is_renderbox(__builtin_return_address(0))) {
+        return NO;
+    }
     if (nm_v2_ios_feature_sets_enabled(nm_v2_state_chip_id(nm_v2_state(self))) &&
         (featureSet <= 10 || (featureSet >= 12 && featureSet <= 14))) {
         return YES;
@@ -39837,7 +39974,13 @@ static inline Class nm_v2_device_superclass(void) {
 - (BOOL)supportsTextureSwizzle { return YES; }
 - (BOOL)supportsSRGBwrites { return YES; }
 - (BOOL)supportsBGR10A2 { return YES; }
-- (BOOL)supportsExtendedXR10Formats { return NM_V2_ADVERTISE_EXTENDED_XR10; }
+- (BOOL)supportsExtendedXR10Formats {
+    if (nm_v2_state_chip_id(nm_v2_state(self)) == NM_ADRENO650_CHIP_ID) {
+        const char *pn = getprogname();
+        return (pn && strstr(pn, "AegirPoster") != NULL) ? YES : NO;
+    }
+    return NM_V2_ADVERTISE_EXTENDED_XR10;
+}
 - (BOOL)supportsExtendedYUVFormats { return YES; }
 - (BOOL)supportsNonUniformThreadgroupSize { return YES; }
 - (BOOL)supportsBaseVertexInstanceDrawing { return YES; }
@@ -43525,6 +43668,9 @@ static NSData *nm_v2_mmap_read_file(const char *path) {
     if (!url) {
         if (error) *error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"metallib URL is nil");
         return nil;
+    }
+    if (!url.scheme && !url.host && !url.baseURL && [url.path hasPrefix:@"/"]) {
+        url = [NSURL fileURLWithPath:url.path isDirectory:NO];
     }
     NSData *data = [NSData dataWithContentsOfURL:url options:NSDataReadingMappedIfSafe error:error];
     if (!data && url.isFileURL && url.path.length > 0) {
