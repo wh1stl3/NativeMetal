@@ -196,6 +196,8 @@ NmEmitStatus nm_a740_pack_texture_descriptor_ex(const NmA740TextureDescParams *p
                                                 float min_lod_clamp,
                                                 uint32_t out_dwords[16]);
 
+NmEmitStatus nm_a740_pack_null_texture_descriptor(uint32_t out_dwords[16]);
+
 /* Pack a 16B A740 sampler descriptor into a 64B bindless slot (words 4..15 zeroed). */
 NmEmitStatus nm_a740_pack_sampler_descriptor(const NmA740SamplerDescParams *params,
                                              uint32_t out_dwords[16]);

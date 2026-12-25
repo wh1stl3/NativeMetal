@@ -19,9 +19,12 @@
 @property (nonatomic) NSUInteger initialCapacity;
 @end
 
-@protocol MTLCommandBufferResidencyCompat
-@optional
-- (void)useResidencySet:(id<MTLResidencySet>)residencySet;
+static const MTLArgumentAccess MTLBindingAccessReadOnly  = MTLArgumentAccessReadOnly;
+static const MTLArgumentAccess MTLBindingAccessReadWrite = MTLArgumentAccessReadWrite;
+static const MTLArgumentAccess MTLBindingAccessWriteOnly = MTLArgumentAccessWriteOnly;
+
+@interface NSObject (MTLCommandBufferResidencyCompat)
+- (void)useResidencySet:(id<MTLResidencySet> _Nonnull)residencySet;
 - (void)useResidencySets:(const id<MTLResidencySet> _Nonnull[_Nonnull])residencySets count:(NSUInteger)count;
 @end
 
