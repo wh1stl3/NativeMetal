@@ -265,7 +265,8 @@ extern "C" {
 NmAirStatus nm_air_compiler_create(uint32_t chip_id, NmAirCompiler **out_compiler) {
     if (!out_compiler) return NM_AIR_ERR_INVALID_ARGUMENT;
     *out_compiler = nullptr;
-    if (chip_id != NM_AIR_CHIP_ADRENO_740 && chip_id != NM_AIR_CHIP_ADRENO_750) {
+    if (chip_id != NM_AIR_CHIP_ADRENO_650 &&
+        chip_id != NM_AIR_CHIP_ADRENO_740 && chip_id != NM_AIR_CHIP_ADRENO_750) {
         return NM_AIR_ERR_UNSUPPORTED_CHIP;
     }
 
@@ -291,8 +292,9 @@ NmAirStatus nm_air_compiler_create(uint32_t chip_id, NmAirCompiler **out_compile
         // Adreno 750 (a7xx_gen3) keeps early preambles enabled by default; allow opt-out via
         // NM_AIR_DISABLE_EARLY_PREAMBLE=1 for A/B debugging.
         ctx->dev_info.props.has_early_preamble = !early_preamble_disabled();
-    } else if (chip_id == NM_AIR_CHIP_ADRENO_740 &&
-               (!a740_early_preamble_enabled() || early_preamble_disabled())) {
+    } else if (chip_id == NM_AIR_CHIP_ADRENO_650 ||
+               (chip_id == NM_AIR_CHIP_ADRENO_740 &&
+                (!a740_early_preamble_enabled() || early_preamble_disabled()))) {
         // On Adreno 740 (a7xx_gen2), keep standard wave-0 preambles (`has_early_preamble = false`)
         // unless opted in via NM_AIR_A740_EARLY_PREAMBLE=1 (HW-VSC culled draws trigger the A740
         // early-preamble HW erratum). Both dev_info and dev_info_gfx inherit this setting.
@@ -359,6 +361,25 @@ NmAirStatus nm_air_compiler_create(uint32_t chip_id, NmAirCompiler **out_compile
         ir3_compiler_destroy(ctx->ir3);
         std::free(ctx);
         return NM_AIR_ERR_IR3_COMPILE_FAILED;
+    }
+    if (!ctx->dev_info.props.has_isam_v) {
+        // Adreno 650 (Gen6, !has_isam_v) lacks 32-bit SSBO isam; emit legal ldib/stib.
+        for (struct ir3_compiler *c : {ctx->ir3, ctx->ir3_safe, ctx->ir3_gfx,
+                                       ctx->ir3_gfx_safe, ctx->ir3_nosalu,
+                                       ctx->ir3_nosalu_safe}) {
+            if (c) c->has_isam_ssbo = false;
+        }
+    }
+    if (ctx->ir3->gen == 6) {
+        // Adreno 650 (Gen6) shares 512-vec4 constant RAM between VS and FS; cap each <= 256.
+        for (struct ir3_compiler *c : {ctx->ir3, ctx->ir3_safe, ctx->ir3_gfx,
+                                       ctx->ir3_gfx_safe, ctx->ir3_nosalu,
+                                       ctx->ir3_nosalu_safe}) {
+            if (c) {
+                if (c->max_const_geom > 256) c->max_const_geom = 256;
+                if (c->max_const_frag > 256) c->max_const_frag = 256;
+            }
+        }
     }
     if (ctx->ir3->gen >= 7) {
         // Adreno 750 (0x43051401) selective hardware hazard workaround:

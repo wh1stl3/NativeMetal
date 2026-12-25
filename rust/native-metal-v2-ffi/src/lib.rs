@@ -10969,10 +10969,11 @@ fn batch_commit_impl(
                 let lrz_disabled = *LRZ_DISABLED.get_or_init(|| {
                     matches!(std::env::var("NATIVE_METAL_DISABLE_LRZ").as_deref(), Ok(v) if !v.is_empty() && v != "0")
                 });
-                if !lrz_disabled {
-                    // Only allocate the 2 MiB wired LRZ scratch BO when a batch actually contains
-                    // a depth pass (2D desktop/UI clients with color-only passes pay 0 bytes!).
-                    let has_depth_rp = opt_prepared.as_ref().map_or_else(
+                let is_a6xx = (d.chip_id >> 24) == 0x06;
+                if !lrz_disabled || is_a6xx {
+                    // On A6xx (A650), keep at least a 4 KiB tail scratch page for mandatory *_TS
+                    // event writes even for color-only 2D UI batches.
+                    let has_depth_rp = !lrz_disabled && opt_prepared.as_ref().map_or_else(
                         || taken_plan.has_depth_pass(),
                         |p| p.telemetry.depth_pass_count > 0,
                     );
@@ -11650,6 +11651,12 @@ fn batch_commit_impl(
             let enable_ib2 = *GMEM_IB2_ENABLED.get_or_init(|| {
                 std::env::var("NM_V2_DISABLE_GMEM_IB2").as_deref() != Ok("1")
             });
+            let is_a6xx = (d.chip_id >> 24) == 0x06;
+            let lrz_scratch_bytes = if is_a6xx && lrz_scratch_bytes >= 4096 {
+                lrz_scratch_bytes - 4096
+            } else {
+                lrz_scratch_bytes
+            };
             let mut lrz_guard = d.lrz_tracker.lock().ok();
             let lrz_tracker_ptr: *mut NmPm4LrzTracker = if let Some(ref mut tr) = lrz_guard {
                 if lrz_reset_tracker {

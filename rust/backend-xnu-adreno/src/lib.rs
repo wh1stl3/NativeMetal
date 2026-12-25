@@ -985,6 +985,10 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
         &mut self.transport
     }
 
+    pub fn is_a650(&self) -> bool {
+        self.dev_info.chip_id == native_metal_schema::ADRENO650_CHIP_ID
+    }
+
     pub fn owned_is_coherent(&self) -> bool {
         (self.params.flags & params_flags::OWNED_COHERENT) != 0
     }
@@ -2246,7 +2250,7 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
                     map_perm::READ,
                 )
             }
-        } else if mapped.effective_rw_coherent_import || mapped.effective_uncached_import {
+        } else if !self.is_a650() && (mapped.effective_rw_coherent_import || mapped.effective_uncached_import) {
             (
                 CoherencyMode::OwnedCoherent,
                 (prep.base_vis_flags
@@ -5675,7 +5679,7 @@ impl<T: XnuAdrenoTransport> GpuBackendPrimitives for XnuAdrenoBackend<T> {
                     map_perm::READ,
                 )
             }
-        } else if effective_rw_coherent_import || effective_uncached_import {
+        } else if !self.is_a650() && (effective_rw_coherent_import || effective_uncached_import) {
             // Either hardware WB-IS coherent import OR kernel-verified WC/non-cacheable (`ownerUncached`)
             // import: CPU data cache holds no dirty/stale lines for these pages (kernel `submit()` already
             // executes `dsb sy` before ring doorbell), so skip redundant userspace `dc cvac` / `dc civac`.
