@@ -19,6 +19,7 @@
 #include <CommonCrypto/CommonDigest.h>
 #include <dlfcn.h>
 #include <mach/mach.h>
+#include <mach/mach_time.h>
 #if __has_include(<IOKit/IOKitLib.h>)
 #include <IOKit/IOKitLib.h>
 #else
@@ -3040,6 +3041,19 @@ __attribute__((constructor)) static void nm_v2_init_ca_pacing_from_bootargs(void
             return;
         }
         gNmCaFreeWakeupDisabled.store(access("/tmp/nm_disable_free_wakeup", F_OK) == 0, std::memory_order_relaxed);
+        static SEL rateSel = sel_registerName("minimumFrameTime");
+        Method rateM = display ? class_getInstanceMethod(display, rateSel) : nullptr;
+        const bool haveRateM = (rateM && method_getTypeEncoding(rateM)[0] == 'Q');
+        mach_timebase_info_data_t tb = {1, 1};
+        (void)mach_timebase_info(&tb);
+        const double ticksPerSec = (tb.numer > 0 && tb.denom > 0)
+            ? ((double)tb.denom * 1e9 / (double)tb.numer) : 1e9;
+        struct NmCaRateSlot {
+            std::atomic<uintptr_t> owner{0};
+            std::atomic<uint64_t> sampledNs{0};
+            std::atomic<double> refresh{0.0};
+        };
+        static NmCaRateSlot sRateSlots[4];
         static auto wakeGrid = reinterpret_cast<double (*)(id, SEL)>(method_getImplementation(wake));
         method_setImplementation(wake, imp_implementationWithBlock(^double(id selfObj) {
             const double grid = wakeGrid(selfObj, wakeSel);
@@ -3047,13 +3061,38 @@ __attribute__((constructor)) static void nm_v2_init_ca_pacing_from_bootargs(void
             gNmCaLastAskNs.store(nowNs, std::memory_order_relaxed);
             nm_v2_ca_refresh_live_toggles(nowNs);
             if (gNmCaFreeWakeupDisabled.load(std::memory_order_relaxed)) return grid;
-            // Dynamically track live panel refresh rate (e.g. 144 Hz / 90 Hz / 60 Hz when boot-args
-            // specifies vsync=120) instead of disabling ca-free-wakeup on non-120 Hz modes. During
-            // ProMotion idle dips (< 60 Hz, e.g. 30/48/50 Hz), keep nominal `hz` so waking into a
-            // high-refresh animation never paces at 30 Hz during the 100 ms sysctl cache window.
-            const uint32_t panelHz = nm_v2_ca_panel_hz(nowNs);
-            const uint32_t effHz = (panelHz >= 60u && panelHz <= 240u) ? panelHz : hz;
-            const double effRefresh = 1.0 / (double)effHz;
+            double effRefresh = refresh;
+            if (haveRateM) {
+                const uintptr_t key = (uintptr_t)(__bridge void *)selfObj;
+                NmCaRateSlot *slot = &sRateSlots[(key >> 4) & 3u];
+                uintptr_t curOwner = slot->owner.load(std::memory_order_relaxed);
+                uint64_t lastSample = slot->sampledNs.load(std::memory_order_relaxed);
+                double cached = slot->refresh.load(std::memory_order_relaxed);
+                if (curOwner != key || cached <= 0.0 || nowNs - lastSample >= 500000000ULL) {
+                    const uint64_t raw = reinterpret_cast<uint64_t (*)(id, SEL)>(objc_msgSend)(selfObj, rateSel);
+                    double cand = 0.0;
+                    const double units[2] = {ticksPerSec, 1e9};
+                    for (int ui = 0; ui < 2; ++ui) {
+                        if (raw > 0 && units[ui] > 0.0) {
+                            const double r = (double)raw / units[ui];
+                            if (r > 0.0 && (1.0 / r) >= 30.0 && (1.0 / r) <= 240.0) {
+                                cand = r;
+                                break;
+                            }
+                        }
+                    }
+                    if (cand > 0.0) {
+                        cached = cand;
+                        slot->owner.store(key, std::memory_order_relaxed);
+                        slot->refresh.store(cand, std::memory_order_relaxed);
+                        slot->sampledNs.store(nowNs, std::memory_order_relaxed);
+                    }
+                }
+                if (cached > 0.0) effRefresh = cached;
+            } else {
+                const uint32_t panelHz = nm_v2_ca_panel_hz(nowNs);
+                if (panelHz >= 60u && panelHz <= 240u) effRefresh = 1.0 / (double)panelHz;
+            }
             const uint64_t beganNs = gNmCaUpdateBeganNs.load(std::memory_order_relaxed);
             if (grid <= 0.0 || !beganNs) return grid;
             const double now = (double)nowNs * 1e-9;
@@ -12868,6 +12907,7 @@ static std::unordered_map<std::string, NMV2ProfAgg> &nm_v2_prof_map(void) {
     NSArray<NMV2IoSurfaceShadowRoot *> *_committedShadowWriteRoots; // #510 P1 #6: commit-time pending write roots
     uint64_t _committedDirectWriteId; // #510 P1 #6: commit-time direct write tracker ID
     uint8_t _commitRegState;          // #510 F7: 0=NotStarted, 1=Registering, 2=Registered (guarded by _waitCond)
+    BOOL _writesIoSurface;
     NSMutableArray *_retainedObjects;
     uintptr_t _retainedRecent[64];
     id _videoLease;
@@ -26033,6 +26073,15 @@ static NMV2VideoLease *nm_v2_create_video_lease(NSArray *objects) NS_RETURNS_RET
             lease = nil;
         }
     }
+    BOOL writesSurf = (explicitWrites.count > 0);
+    if (!writesSurf) {
+        for (const auto &wr : writeRanges) {
+            if (wr.iosurfaceId != 0u || wr.fallbackSurfPtr != 0ULL) {
+                writesSurf = YES;
+                break;
+            }
+        }
+    }
     if (explicitWrites.count > 0 || !writeRanges.empty()) {
         uint64_t cwId = 0ULL;
         NSArray<NMV2IoSurfaceShadowRoot *> *registered =
@@ -26047,6 +26096,7 @@ static NMV2VideoLease *nm_v2_create_video_lease(NSArray *objects) NS_RETURNS_RET
         }
     }
     [_waitCond lock];
+    _writesIoSurface = writesSurf;
     _commitRegState = 2u;
     if (_waitCondWaiters > 0u) [_waitCond broadcast];
     [_waitCond unlock];
@@ -28803,6 +28853,7 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
     }
 }
 - (void)waitUntilScheduled {
+    void *nmWaitCaller = __builtin_extract_return_addr(__builtin_return_address(0));
     NM_CPUPROF_SCOPE(kNmProfWaitSched);
     if (__builtin_expect(gNmCpuProf.active.load(std::memory_order_relaxed), 0) &&
         pthread_equal(pthread_self(), gNmCpuProf.mainTid)) {
@@ -28827,17 +28878,33 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
     [self _ensureSubmittedIfOnSubmitQueue];
     NMV2DeviceState *st = nm_v2_state(_device);
     const BOOL onPresentQ = (st && dispatch_get_specific(&kNMV2PresentQueueKey) == (__bridge void *)st);
+    BOOL needCgSurfaceWait = NO;
     [_waitCond lock];
+    BOOL reentrantWait = NO;
     for (;;) {
-        const BOOL reentrant = [self _isOccupyingCallbackQueueLocked];
-        if ((reentrant || onPresentQ) ? _submitDone : _scheduledHandlersDone) {
+        reentrantWait = [self _isOccupyingCallbackQueueLocked];
+        if ((reentrantWait || onPresentQ) ? _submitDone : _scheduledHandlersDone) {
             break;
         }
         _waitCondWaiters += 1u;
         [_waitCond wait];
         _waitCondWaiters -= 1u;
     }
+    needCgSurfaceWait = (_writesIoSurface && !reentrantWait && !onPresentQ && !nm_v2_is_window_server_proc());
     [_waitCond unlock];
+    if (needCgSurfaceWait) {
+        static int sCgWaitEn = -1;
+        if (sCgWaitEn < 0) {
+            const char *env = getenv("NM_CG_SURFACE_WAIT");
+            sCgWaitEn = (env && env[0] == '0') ? 0 : 1;
+        }
+        if (sCgWaitEn && nmWaitCaller) {
+            Dl_info di = {};
+            if (dladdr(nmWaitCaller, &di) && di.dli_fname && strstr(di.dli_fname, "/QuartzCore.framework/")) {
+                [self waitUntilCompleted];
+            }
+        }
+    }
 }
 - (void)waitUntilCompleted {
     NM_CPUPROF_SCOPE(kNmProfWaitComp);
