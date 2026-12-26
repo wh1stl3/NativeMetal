@@ -28896,7 +28896,7 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
         static int sCgWaitEn = -1;
         if (sCgWaitEn < 0) {
             const char *env = getenv("NM_CG_SURFACE_WAIT");
-            sCgWaitEn = (env && env[0] == '0') ? 0 : 1;
+            sCgWaitEn = (env && env[0] == '1') ? 1 : 0;
         }
         if (sCgWaitEn && nmWaitCaller) {
             Dl_info di = {};
@@ -41978,6 +41978,7 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
     const BOOL bindBiPlanarYCbCr =
         (ycbcrFmt != NM_FMT_NONE) &&
         (rawMtlFmt == (uint64_t)MTLPixelFormatInvalid || (rawMtlFmt >= 500u && rawMtlFmt <= 505u));
+    if (bindBiPlanarYCbCr) return nil;
 
     // Bracket IOSurface address queries with IOSurfaceLock/Unlock and compute tight per-plane
     // upper bounds (stopping before any higher plane!) before creating views or shadow copies (#179.4, #510).
