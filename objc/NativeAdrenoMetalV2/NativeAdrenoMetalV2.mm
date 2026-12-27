@@ -3774,7 +3774,9 @@ static void nm_v2_rotate_writeback_plane(uint8_t *dstPhys, size_t physBpr, size_
     uint32_t _shadowHeight;       // Logical shadow height (rows)
     uint32_t _rotBpp;             // Bytes per pixel for rotated shadow sync
     uint8_t _rotMode;             // 0=none, 1=90deg, 2=180deg, 3=270deg
-    uint16_t _ycbcrConvertFmt;    // 0=none, NM_FMT_YCBCR_420V or NM_FMT_YCBCR_420F -> BGRA8 BT.709
+    uint16_t _ycbcrConvertFmt;    // 0=none, NM_FMT_YCBCR_420V/420F/P010 -> BGRA8 BT.709 or raw codes
+    BOOL _ycbcrRawCodes;          // YES for MTLPixelFormatRGB8/RGB10_420_2P (540/543): [Cb,Y,Cr,0xFF]
+    BOOL _ycbcrFullRange;         // YES for 420f/xf20 full-range YCbCr
     uint64_t _ycbcrPlane1Rel;     // UV plane byte offset relative to surfBase
     size_t _ycbcrPlane1Bpr;       // UV plane bytes-per-row
     size_t _ycbcrPlane1Height;    // UV plane height in rows
@@ -4220,6 +4222,8 @@ struct NMV2AirInFlightCompile {
                                              shadowWidth:(uint32_t)shadowWidth
                                             shadowHeight:(uint32_t)shadowHeight
                                          ycbcrConvertFmt:(uint16_t)ycbcrConvertFmt
+                                           ycbcrRawCodes:(BOOL)ycbcrRawCodes
+                                          ycbcrFullRange:(BOOL)ycbcrFullRange
                                           ycbcrPlane1Rel:(uint64_t)ycbcrPlane1Rel
                                           ycbcrPlane1Bpr:(size_t)ycbcrPlane1Bpr
                                        ycbcrPlane1Height:(size_t)ycbcrPlane1Height
@@ -8578,6 +8582,8 @@ nmv2_ios_root_unlocked:
                                  shadowWidth:shadowWidth
                                 shadowHeight:shadowHeight
                              ycbcrConvertFmt:0u
+                               ycbcrRawCodes:NO
+                              ycbcrFullRange:NO
                               ycbcrPlane1Rel:0ULL
                               ycbcrPlane1Bpr:0u
                            ycbcrPlane1Height:0u
@@ -8597,6 +8603,8 @@ nmv2_ios_root_unlocked:
                                              shadowWidth:(uint32_t)shadowWidth
                                             shadowHeight:(uint32_t)shadowHeight
                                          ycbcrConvertFmt:(uint16_t)ycbcrConvertFmt
+                                           ycbcrRawCodes:(BOOL)ycbcrRawCodes
+                                          ycbcrFullRange:(BOOL)ycbcrFullRange
                                           ycbcrPlane1Rel:(uint64_t)ycbcrPlane1Rel
                                           ycbcrPlane1Bpr:(size_t)ycbcrPlane1Bpr
                                        ycbcrPlane1Height:(size_t)ycbcrPlane1Height
@@ -8690,6 +8698,8 @@ nmv2_ios_root_unlocked:
                 r->_shadowWidth == shadowWidth &&
                 r->_shadowHeight == (uint32_t)effShadowH &&
                 r->_ycbcrConvertFmt == ycbcrConvertFmt &&
+                r->_ycbcrRawCodes == ycbcrRawCodes &&
+                r->_ycbcrFullRange == ycbcrFullRange &&
                 r->_ycbcrPlane1Rel == ycbcrPlane1Rel &&
                 r->_ycbcrPlane1Bpr == ycbcrPlane1Bpr &&
                 r->_ycbcrPlane1Height == ycbcrPlane1Height) {
@@ -8732,6 +8742,8 @@ nmv2_ios_root_unlocked:
         placeholder->_rotBpp = rotBpp;
         placeholder->_rotMode = rotMode;
         placeholder->_ycbcrConvertFmt = ycbcrConvertFmt;
+        placeholder->_ycbcrRawCodes = ycbcrRawCodes;
+        placeholder->_ycbcrFullRange = ycbcrFullRange;
         placeholder->_ycbcrPlane1Rel = ycbcrPlane1Rel;
         placeholder->_ycbcrPlane1Bpr = ycbcrPlane1Bpr;
         placeholder->_ycbcrPlane1Height = ycbcrPlane1Height;
@@ -9634,7 +9646,7 @@ nmv2_ios_root_unlocked:
             }
             BOOL needsUpload = NO;
             [_shadowCond lock];
-            needsUpload = !r->_shadowHasValidData || (curSeed != r->_lastSyncedSeed) || hasDirectAlias;
+            needsUpload = !r->_shadowHasValidData || (curSeed != r->_lastSyncedSeed) || (curSeed == 0u) || (r->_ycbcrConvertFmt != 0u) || hasDirectAlias;
             [_shadowCond unlock];
             BOOL copyOk = YES;
             if (needsUpload) {
@@ -9652,18 +9664,22 @@ nmv2_ios_root_unlocked:
                         const uint32_t h = r->_shadowHeight;
                         const size_t uvBpr = r->_ycbcrPlane1Bpr;
                         const size_t uvH = r->_ycbcrPlane1Height;
+                        const bool is10Bit = (r->_ycbcrConvertFmt == NM_FMT_YCBCR_P010);
+                        const uint64_t p0MinBytes = (uint64_t)w * (is10Bit ? 2ULL : 1ULL);
+                        const uint64_t uvMinBytes = (((uint64_t)w + 1ULL) & ~1ULL) * (is10Bit ? 2ULL : 1ULL);
                         if (r->_ycbcrPlane1Rel >= (uint64_t)allocSize ||
                             uvBpr == 0u || uvH == 0u ||
                             uvBpr > (size_t)(((uint64_t)allocSize - r->_ycbcrPlane1Rel) / (uint64_t)uvH) ||
-                            (uint64_t)w > (uint64_t)r->_origBpr ||
+                            p0MinBytes > (uint64_t)r->_origBpr ||
                             (uint64_t)h > (uint64_t)r->_planeHeight ||
-                            ((uint64_t)w + 1ULL) > (uint64_t)uvBpr ||
+                            uvMinBytes > (uint64_t)uvBpr ||
                             ((uint64_t)h + 1ULL) / 2ULL > (uint64_t)uvH ||
                             (uint64_t)w * 4ULL > (uint64_t)r->_shadowBpr) {
                             copyOk = NO;
                         } else {
                             const uint8_t *uvBase = (const uint8_t *)surfBase + r->_ycbcrPlane1Rel;
-                            const bool fullRange = (r->_ycbcrConvertFmt == NM_FMT_YCBCR_420F);
+                            const bool fullRange = r->_ycbcrFullRange || (r->_ycbcrConvertFmt == NM_FMT_YCBCR_420F);
+                            const bool rawCodes = r->_ycbcrRawCodes;
                             auto clamp8 = [](int v) -> uint8_t {
                                 return (v < 0) ? 0u : ((v > 255) ? 255u : (uint8_t)v);
                             };
@@ -9671,26 +9687,74 @@ nmv2_ios_root_unlocked:
                                 const uint8_t *yRow = srcBase + (size_t)y * r->_origBpr;
                                 const uint8_t *uvRow = uvBase + (size_t)(y >> 1) * uvBpr;
                                 uint8_t *dstRow = dstBase + (size_t)y * (size_t)r->_shadowBpr;
-                                for (uint32_t x = 0u; x < w; ++x) {
-                                    const uint32_t uvi = (x >> 1) * 2u;
-                                    const int d = (int)uvRow[uvi] - 128;
-                                    const int e = (int)uvRow[uvi + 1u] - 128;
-                                    int rV, gV, bV;
-                                    if (fullRange) {
-                                        const int c = (int)yRow[x];
-                                        rV = (256 * c + 403 * e + 128) >> 8;
-                                        gV = (256 * c - 48 * d - 120 * e + 128) >> 8;
-                                        bV = (256 * c + 475 * d + 128) >> 8;
-                                    } else {
-                                        const int c = (int)yRow[x] - 16;
-                                        rV = (298 * c + 459 * e + 128) >> 8;
-                                        gV = (298 * c - 55 * d - 136 * e + 128) >> 8;
-                                        bV = (298 * c + 541 * d + 128) >> 8;
+                                if (is10Bit) {
+                                    const uint16_t *yRow16 = (const uint16_t *)yRow;
+                                    const uint16_t *uvRow16 = (const uint16_t *)uvRow;
+                                    for (uint32_t x = 0u; x < w; ++x) {
+                                        const uint32_t uvi = (x >> 1) * 2u;
+                                        const uint8_t y8 = (uint8_t)(yRow16[x] >> 8);
+                                        const uint8_t cb8 = (uint8_t)(uvRow16[uvi] >> 8);
+                                        const uint8_t cr8 = (uint8_t)(uvRow16[uvi + 1u] >> 8);
+                                        if (rawCodes) {
+                                            // BGRA8 memory order for shader (.r=Cr, .g=Y, .b=Cb, .a=1.0)
+                                            dstRow[x * 4u + 0u] = cb8;
+                                            dstRow[x * 4u + 1u] = y8;
+                                            dstRow[x * 4u + 2u] = cr8;
+                                            dstRow[x * 4u + 3u] = 0xFFu;
+                                        } else {
+                                            const int d = (int)cb8 - 128;
+                                            const int e = (int)cr8 - 128;
+                                            int rV, gV, bV;
+                                            if (fullRange) {
+                                                const int c = (int)y8;
+                                                rV = (256 * c + 403 * e + 128) >> 8;
+                                                gV = (256 * c - 48 * d - 120 * e + 128) >> 8;
+                                                bV = (256 * c + 475 * d + 128) >> 8;
+                                            } else {
+                                                const int c = (int)y8 - 16;
+                                                rV = (298 * c + 459 * e + 128) >> 8;
+                                                gV = (298 * c - 55 * d - 136 * e + 128) >> 8;
+                                                bV = (298 * c + 541 * d + 128) >> 8;
+                                            }
+                                            dstRow[x * 4u + 0u] = clamp8(bV);
+                                            dstRow[x * 4u + 1u] = clamp8(gV);
+                                            dstRow[x * 4u + 2u] = clamp8(rV);
+                                            dstRow[x * 4u + 3u] = 0xFFu;
+                                        }
                                     }
-                                    dstRow[x * 4u + 0u] = clamp8(bV);
-                                    dstRow[x * 4u + 1u] = clamp8(gV);
-                                    dstRow[x * 4u + 2u] = clamp8(rV);
-                                    dstRow[x * 4u + 3u] = 0xFFu;
+                                } else {
+                                    for (uint32_t x = 0u; x < w; ++x) {
+                                        const uint32_t uvi = (x >> 1) * 2u;
+                                        const uint8_t y8 = yRow[x];
+                                        const uint8_t cb8 = uvRow[uvi];
+                                        const uint8_t cr8 = uvRow[uvi + 1u];
+                                        if (rawCodes) {
+                                            // BGRA8 memory order for shader (.r=Cr, .g=Y, .b=Cb, .a=1.0)
+                                            dstRow[x * 4u + 0u] = cb8;
+                                            dstRow[x * 4u + 1u] = y8;
+                                            dstRow[x * 4u + 2u] = cr8;
+                                            dstRow[x * 4u + 3u] = 0xFFu;
+                                        } else {
+                                            const int d = (int)cb8 - 128;
+                                            const int e = (int)cr8 - 128;
+                                            int rV, gV, bV;
+                                            if (fullRange) {
+                                                const int c = (int)y8;
+                                                rV = (256 * c + 403 * e + 128) >> 8;
+                                                gV = (256 * c - 48 * d - 120 * e + 128) >> 8;
+                                                bV = (256 * c + 475 * d + 128) >> 8;
+                                            } else {
+                                                const int c = (int)y8 - 16;
+                                                rV = (298 * c + 459 * e + 128) >> 8;
+                                                gV = (298 * c - 55 * d - 136 * e + 128) >> 8;
+                                                bV = (298 * c + 541 * d + 128) >> 8;
+                                            }
+                                            dstRow[x * 4u + 0u] = clamp8(bV);
+                                            dstRow[x * 4u + 1u] = clamp8(gV);
+                                            dstRow[x * 4u + 2u] = clamp8(rV);
+                                            dstRow[x * 4u + 3u] = 0xFFu;
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -13363,6 +13427,7 @@ struct NMV2SingleSampleResolveCopy {
     uint32_t _depthClipClamp;
     BOOL _depthBiasDirty;
     BOOL _passOpenGLModeEnabled;
+    BOOL _passYInvert;
     BOOL _viewportTransformEnabled;
     BOOL _pipelineStateDirty;
     BOOL _depthStencilDirty;
@@ -14355,6 +14420,106 @@ static void nm_v2_glir_run_large_stack(void (^body)(void)) {
     }
 }
 
+// Remap OpenGL ES clip-space z in [-w, w] to Metal [0, w] on GLESIR vertex shaders
+// generated by libGLVMPlugin (adapted from Kerfand/UniXNU-fuxi nbGLRemapDepth).
+static void nm_v2_glir_remap_depth(void *llvm, void *module) {
+    if (!llvm || !module) return;
+#define NM_LLVM_SYM(T, n) static auto n = (T)dlsym(llvm, #n)
+    typedef void *V;
+    typedef void *B;
+    NM_LLVM_SYM(unsigned (*)(V, const char *), LLVMGetNamedMetadataNumOperands);
+    NM_LLVM_SYM(void (*)(V, const char *, V *), LLVMGetNamedMetadataOperands);
+    NM_LLVM_SYM(unsigned (*)(V), LLVMGetMDNodeNumOperands);
+    NM_LLVM_SYM(void (*)(V, V *), LLVMGetMDNodeOperands);
+    NM_LLVM_SYM(const char *(*)(V, unsigned *), LLVMGetMDString);
+    NM_LLVM_SYM(V (*)(V, const char *), LLVMGetNamedFunction);
+    NM_LLVM_SYM(V (*)(V), LLVMGetFirstFunction);
+    NM_LLVM_SYM(V (*)(V), LLVMGetNextFunction);
+    NM_LLVM_SYM(int (*)(V), LLVMIsDeclaration);
+    NM_LLVM_SYM(V (*)(V), LLVMGetFirstBasicBlock);
+    NM_LLVM_SYM(V (*)(V), LLVMGetNextBasicBlock);
+    NM_LLVM_SYM(V (*)(V), LLVMGetBasicBlockTerminator);
+    NM_LLVM_SYM(int (*)(V), LLVMGetInstructionOpcode);
+    NM_LLVM_SYM(int (*)(V), LLVMGetNumOperands);
+    NM_LLVM_SYM(V (*)(V, unsigned), LLVMGetOperand);
+    NM_LLVM_SYM(void (*)(V, unsigned, V), LLVMSetOperand);
+    NM_LLVM_SYM(V (*)(V), LLVMGetModuleContext);
+    NM_LLVM_SYM(B (*)(V), LLVMCreateBuilderInContext);
+    NM_LLVM_SYM(void (*)(B, V), LLVMPositionBuilderBefore);
+    NM_LLVM_SYM(void (*)(B), LLVMDisposeBuilder);
+    NM_LLVM_SYM(V (*)(B, V, unsigned, const char *), LLVMBuildExtractValue);
+    NM_LLVM_SYM(V (*)(B, V, V, unsigned, const char *), LLVMBuildInsertValue);
+    NM_LLVM_SYM(V (*)(B, V, V, const char *), LLVMBuildExtractElement);
+    NM_LLVM_SYM(V (*)(B, V, V, V, const char *), LLVMBuildInsertElement);
+    NM_LLVM_SYM(V (*)(B, V, V, const char *), LLVMBuildFAdd);
+    NM_LLVM_SYM(V (*)(B, V, V, const char *), LLVMBuildFMul);
+    NM_LLVM_SYM(V (*)(V, double), LLVMConstReal);
+    NM_LLVM_SYM(V (*)(V, unsigned long long, int), LLVMConstInt);
+    NM_LLVM_SYM(V (*)(V), LLVMTypeOf);
+    NM_LLVM_SYM(int (*)(V), LLVMGetTypeKind);
+    NM_LLVM_SYM(V (*)(V), LLVMFloatTypeInContext);
+    NM_LLVM_SYM(V (*)(V), LLVMInt32TypeInContext);
+#undef NM_LLVM_SYM
+    if (!LLVMGetNamedMetadataNumOperands || !LLVMGetNamedMetadataOperands ||
+        !LLVMGetMDNodeNumOperands || !LLVMGetMDNodeOperands || !LLVMGetMDString ||
+        !LLVMBuildExtractValue || !LLVMBuildInsertValue || !LLVMBuildExtractElement ||
+        !LLVMBuildInsertElement || !LLVMBuildFAdd || !LLVMBuildFMul ||
+        !LLVMSetOperand || !LLVMFloatTypeInContext || !LLVMInt32TypeInContext) {
+        return;
+    }
+    if (LLVMGetNamedMetadataNumOperands(module, "air.vertex") != 1u) return;
+    V entry = nullptr;
+    LLVMGetNamedMetadataOperands(module, "air.vertex", &entry);
+    if (!entry || LLVMGetMDNodeNumOperands(entry) < 2u) return;
+    V ops[8] = {};
+    const unsigned n = LLVMGetMDNodeNumOperands(entry);
+    if (n > 8u) return;
+    LLVMGetMDNodeOperands(entry, ops);
+    const unsigned outs = LLVMGetMDNodeNumOperands(ops[1]);
+    if (outs == 0u || outs > 64u) return;
+    V outList[64] = {};
+    LLVMGetMDNodeOperands(ops[1], outList);
+    int position = -1;
+    for (unsigned i = 0u; i < outs && position < 0; ++i) {
+        if (!outList[i] || LLVMGetMDNodeNumOperands(outList[i]) < 1u) continue;
+        V first[16] = {};
+        if (LLVMGetMDNodeNumOperands(outList[i]) > 16u) continue;
+        LLVMGetMDNodeOperands(outList[i], first);
+        unsigned len = 0u;
+        const char *s = first[0] ? LLVMGetMDString(first[0], &len) : nullptr;
+        if (s && len == 12u && memcmp(s, "air.position", 12u) == 0) {
+            position = (int)i;
+        }
+    }
+    if (position < 0) return;
+    V fn = LLVMGetNamedFunction ? LLVMGetNamedFunction(module, "#main") : nullptr;
+    if (!fn && LLVMGetFirstFunction && LLVMGetNextFunction && LLVMIsDeclaration) {
+        for (V cand = LLVMGetFirstFunction(module); cand; cand = LLVMGetNextFunction(cand)) {
+            if (!LLVMIsDeclaration(cand)) { fn = cand; break; }
+        }
+    }
+    if (!fn) return;
+    V cx = LLVMGetModuleContext(module);
+    B b = LLVMCreateBuilderInContext(cx);
+    V f32 = LLVMFloatTypeInContext(cx);
+    V i32 = LLVMInt32TypeInContext(cx);
+    for (V bb = LLVMGetFirstBasicBlock(fn); bb; bb = LLVMGetNextBasicBlock(bb)) {
+        V term = LLVMGetBasicBlockTerminator(bb);
+        if (!term || LLVMGetInstructionOpcode(term) != 1 /* LLVMRet */ || LLVMGetNumOperands(term) < 1) continue;
+        V value = LLVMGetOperand(term, 0);
+        const bool aggregate = (LLVMGetTypeKind(LLVMTypeOf(value)) == 10 /* LLVMStructTypeKind */);
+        if (!aggregate && position != 0) continue;
+        LLVMPositionBuilderBefore(b, term);
+        V pos = aggregate ? LLVMBuildExtractValue(b, value, (unsigned)position, "") : value;
+        V z = LLVMBuildExtractElement(b, pos, LLVMConstInt(i32, 2, 0), "");
+        V w = LLVMBuildExtractElement(b, pos, LLVMConstInt(i32, 3, 0), "");
+        V nz = LLVMBuildFMul(b, LLVMBuildFAdd(b, z, w, ""), LLVMConstReal(f32, 0.5), "");
+        V pos2 = LLVMBuildInsertElement(b, pos, nz, LLVMConstInt(i32, 2, 0), "");
+        LLVMSetOperand(term, 0, aggregate ? LLVMBuildInsertValue(b, value, pos2, (unsigned)position, "") : pos2);
+    }
+    LLVMDisposeBuilder(b);
+}
+
 struct NMV2GlirCodegenAPI {
     void *(*llvmCtxCreate)(void);
     void *(*llvmWriteBC)(void *mod);
@@ -14371,6 +14536,7 @@ struct NMV2GlirCodegenAPI {
                       const void *plugin, size_t pluginLen,
                       void **outRet, size_t *outRetLen);
     void *(*glesGen)(void *ctx, const void *glir, size_t glirLen);
+    void *llvmHandle;
     BOOL llvmReady;
 };
 
@@ -14400,6 +14566,10 @@ static const NMV2GlirCodegenAPI &nm_v2_glir_codegen_api(void) {
                 ? "/System/Library/PrivateFrameworks/GPUCompiler.framework/Libraries/libLLVM.dylib"
                 : ("/System/Library/PrivateFrameworks/GPUCompiler.framework/Versions/" + v + "/Libraries/libLLVM.dylib");
             void *candLlvm = dlopen(llvmPath.c_str(), RTLD_NOW | RTLD_LOCAL);
+            if (!candLlvm && v.empty()) {
+                // iPadOS 17 (21H461) ships libLLVM.dylib only at /usr/lib/libLLVM.dylib.
+                candLlvm = dlopen("/usr/lib/libLLVM.dylib", RTLD_NOW | RTLD_LOCAL);
+            }
             if (!candLlvm) continue;
             auto ctxC = (void *(*)(void))dlsym(candLlvm, "LLVMContextCreate");
             auto wBC = (void *(*)(void *))dlsym(candLlvm, "LLVMWriteBitcodeToMemoryBuffer");
@@ -14470,6 +14640,7 @@ static const NMV2GlirCodegenAPI &nm_v2_glir_codegen_api(void) {
                 sApi.llvmGetName = (const char *(*)(void *))dlsym(candLlvm, "LLVMGetValueName");
                 sApi.gldGenPR = genPR;
                 sApi.glesGen = genGles;
+                sApi.llvmHandle = candLlvm;
                 sApi.llvmReady = YES;
                 break;
             }
@@ -14598,6 +14769,7 @@ static NSData *nm_v2_compile_glir_to_air_mtlb(NSData *glirData,
 
             if (bitcodeType == 3u) {
                 mod = api.glesGen(ctx, glirPtr, glirLen);
+                if (mod) nm_v2_glir_remap_depth(api.llvmHandle, mod);
             } else {
                 mod = api.gldGenPR(ctx, glirPtr, glirLen, plugPtr, plugLen, &retPtr, &retLen);
             }
@@ -16131,11 +16303,7 @@ static void nm_v2_buffer_register_child_view(NMV2Buffer *buf, uint64_t viewTok) 
     }
 }
 - (BOOL)canGenerateMipmapLevels {
-    const NSUInteger mips = _desc ? (_desc.mipmapLevelCount ? _desc.mipmapLevelCount : 1) : 1;
-    return (mips > 1 && (_layout == NM_LAYOUT_LINEAR || _layout == NM_LAYOUT_TILED_6_3) && _hasMipLayout &&
-            !nm_v2_is_depth_stencil_format(_nmPixelFormat) &&
-            nm_v2_is_bc_format(_nmPixelFormat) == 0u &&
-            (!_desc || _desc.sampleCount <= 1));
+    return NO;
 }
 - (BOOL)_resolveMipLevel:(NSUInteger)level
                    slice:(NSUInteger)slice
@@ -30820,11 +30988,23 @@ static void nm_v2_copy_promoted_linear_to_ubwc(NMV2CommandBuffer *cb,
     enc->_viewportTransformEnabled = YES;
     {
         SEL glModeSel = sel_registerName("openGLModeEnabled");
+        BOOL passGl = NO;
         if (desc && [desc respondsToSelector:glModeSel]) {
-            enc->_passOpenGLModeEnabled = ((BOOL (*)(id, SEL))objc_msgSend)(desc, glModeSel);
-        } else {
-            enc->_passOpenGLModeEnabled = NO;
+            passGl = ((BOOL (*)(id, SEL))objc_msgSend)(desc, glModeSel);
         }
+        enc->_passOpenGLModeEnabled = passGl || (_queue && _queue->_openGLModeEnabled);
+        SEL yInvSel = sel_registerName("yInvert");
+        BOOL yInv = NO;
+        if (desc && desc.colorAttachments) {
+            MTLRenderPassColorAttachmentDescriptor *ca0 = desc.colorAttachments[0];
+            if (ca0 && ca0.texture && [ca0 respondsToSelector:yInvSel]) {
+                yInv = ((BOOL (*)(id, SEL))objc_msgSend)(ca0, yInvSel);
+            }
+        }
+        if (!yInv && desc && desc.depthAttachment && desc.depthAttachment.texture && [desc.depthAttachment respondsToSelector:yInvSel]) {
+            yInv = ((BOOL (*)(id, SEL))objc_msgSend)(desc.depthAttachment, yInvSel);
+        }
+        enc->_passYInvert = yInv;
     }
     // When pass-level openGLModeEnabled is set, force emitting the [-1,1] Z-clip flags.
     if (enc->_passOpenGLModeEnabled) {
@@ -36414,15 +36594,18 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
         const MTLViewport &vp = _slots->viewports[(i < vpCount) ? i : (vpCount - 1u)];
         const MTLScissorRect &sc = _slots->scissors[(i < scCount) ? i : (scCount - 1u)];
         entries[i].origin_x = (float)vp.originX;
-        entries[i].origin_y = (float)vp.originY;
+        entries[i].origin_y = _passYInvert && _renderHeight > 0u ? ((float)_renderHeight - (float)vp.originY) : (float)vp.originY;
         entries[i].width = (float)vp.width;
-        entries[i].height = (float)vp.height;
+        entries[i].height = _passYInvert ? -(float)vp.height : (float)vp.height;
         entries[i].znear = (float)vp.znear;
         entries[i].zfar = (float)vp.zfar;
         uint64_t sx = (uint64_t)sc.x;
         uint64_t sy = (uint64_t)sc.y;
         uint64_t sw = (uint64_t)sc.width;
         uint64_t sh = (uint64_t)sc.height;
+        if (_passYInvert && _renderHeight > 0u && sy + sh <= (uint64_t)_renderHeight) {
+            sy = (uint64_t)_renderHeight - (sy + sh);
+        }
         if (_renderWidth > 0u && _renderHeight > 0u) {
             if (sx >= (uint64_t)_renderWidth || sy >= (uint64_t)_renderHeight || sw == 0u || sh == 0u) {
                 sx = 0u;
@@ -37136,15 +37319,18 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
             const MTLViewport &vp = _slots->viewports[(i < vpCount) ? i : (vpCount - 1u)];
             const MTLScissorRect &sc = _slots->scissors[(i < scCount) ? i : (scCount - 1u)];
             vpEntries[i].origin_x = (float)vp.originX;
-            vpEntries[i].origin_y = (float)vp.originY;
+            vpEntries[i].origin_y = _passYInvert && _renderHeight > 0u ? ((float)_renderHeight - (float)vp.originY) : (float)vp.originY;
             vpEntries[i].width = (float)vp.width;
-            vpEntries[i].height = (float)vp.height;
+            vpEntries[i].height = _passYInvert ? -(float)vp.height : (float)vp.height;
             vpEntries[i].znear = (float)vp.znear;
             vpEntries[i].zfar = (float)vp.zfar;
             uint64_t sx = (uint64_t)sc.x;
             uint64_t sy = (uint64_t)sc.y;
             uint64_t sw = (uint64_t)sc.width;
             uint64_t sh = (uint64_t)sc.height;
+            if (_passYInvert && _renderHeight > 0u && sy + sh <= (uint64_t)_renderHeight) {
+                sy = (uint64_t)_renderHeight - (sy + sh);
+            }
             if (_renderWidth > 0u && _renderHeight > 0u) {
                 if (sx >= (uint64_t)_renderWidth || sy >= (uint64_t)_renderHeight || sw == 0u || sh == 0u) {
                     sx = 0u; sy = 0u; sw = 0u; sh = 0u;
@@ -37179,7 +37365,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
         uint32_t dbFlags = NM_DEPTH_BIAS_FLAG_APPLY_CLIP_MODE |
                            NM_DEPTH_BIAS_FLAG_HAS_CULL_STATE |
                            ((_cullMode & NM_DEPTH_BIAS_CULL_MASK) << NM_DEPTH_BIAS_CULL_SHIFT) |
-                           (_frontFacingCw ? NM_DEPTH_BIAS_FLAG_FRONT_CW : 0u);
+                           ((_frontFacingCw ^ (_passYInvert ? 1 : 0)) ? NM_DEPTH_BIAS_FLAG_FRONT_CW : 0u);
         if (_depthBias != 0.0f || _depthSlopeScale != 0.0f) {
             dbFlags |= NM_DEPTH_BIAS_FLAG_POLY_OFFSET_EN;
         }
@@ -40061,7 +40247,7 @@ static inline BOOL nm_v2_caller_is_renderbox(const void *retAddr) {
     return [self supportsTextureSampleCount:sampleCount];
 }
 - (BOOL)supportsPrimitiveType:(MTLPrimitiveType)primitiveType {
-    return (primitiveType <= MTLPrimitiveTypeTriangleStrip);
+    return ((NSUInteger)primitiveType <= 6u);
 }
 - (BOOL)supportsCounterSampling:(MTLCounterSamplingPoint)samplingPoint {
     (void)samplingPoint;
@@ -40125,7 +40311,7 @@ static inline BOOL nm_v2_caller_is_renderbox(const void *retAddr) {
 }
 // Explicit A740 hardware limits & honest capabilities (Contract 7).
 - (NSUInteger)maxColorAttachments { return 8; }
-- (NSUInteger)maxFramebufferStorageBits { return 512; }
+- (NSUInteger)maxFramebufferStorageBits { return 1024; }
 - (NSUInteger)maxVertexBuffers { return kNMV2MaxComputeBufferSlots; }
 - (NSUInteger)maxFragmentBuffers { return kNMV2MaxComputeBufferSlots; }
 - (NSUInteger)maxComputeBuffers { return kNMV2MaxComputeBufferSlots; }
@@ -42143,8 +42329,13 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
     // single-plane R8/RG8 views (which AVFoundation/CoreAnimation also use on '420v' IOSurfaces).
     BOOL bindBiPlanarYCbCr =
         (ycbcrFmt != NM_FMT_NONE) &&
-        (rawMtlFmt == (uint64_t)MTLPixelFormatInvalid || (rawMtlFmt >= 500u && rawMtlFmt <= 505u));
+        (rawMtlFmt == (uint64_t)MTLPixelFormatInvalid ||
+         (rawMtlFmt >= 500u && rawMtlFmt <= 505u) ||
+         rawMtlFmt == 520u || rawMtlFmt == 525u ||
+         rawMtlFmt == 540u || rawMtlFmt == 543u);
     uint16_t convertYcbcrFmt = 0u;
+    BOOL convertYcbcrRawCodes = NO;
+    BOOL convertYcbcrFullRange = NO;
 
     // Bracket IOSurface address queries with IOSurfaceLock/Unlock and compute tight per-plane
     // upper bounds (stopping before any higher plane!) before creating views or shadow copies (#179.4, #510).
@@ -42310,8 +42501,10 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
         uvH = (uint32_t)plane1Height;
         plane1Fmt = (ycbcrFmt == NM_FMT_YCBCR_P010) ? NM_FMT_RG16_UNORM : NM_FMT_RG8_UNORM;
         p1PhysRange = nm_v2_make_phys_range(surfId, fallbackPtr, (uint64_t)(uintptr_t)plane1Base, p1Rel, p1Bytes, needVmObjQuery);
-        if (ycbcrFmt == NM_FMT_YCBCR_420V || ycbcrFmt == NM_FMT_YCBCR_420F) {
+        if (ycbcrFmt == NM_FMT_YCBCR_420V || ycbcrFmt == NM_FMT_YCBCR_420F || ycbcrFmt == NM_FMT_YCBCR_P010) {
             convertYcbcrFmt = ycbcrFmt;
+            convertYcbcrRawCodes = (rawMtlFmt == 540u || rawMtlFmt == 543u);
+            convertYcbcrFullRange = (surfFourCC == 0x34323066u /* 420f */ || surfFourCC == 0x78663230u /* xf20 */);
             fmt = NM_FMT_BGRA8_UNORM;
             bindBiPlanarYCbCr = NO;
         }
@@ -43424,6 +43617,8 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
                                            shadowWidth:((convertYcbcrFmt != 0u || p0RotMode) ? (uint32_t)desc.width : 0u)
                                           shadowHeight:((convertYcbcrFmt != 0u || p0RotMode) ? (uint32_t)desc.height : (uint32_t)planeHeight)
                                        ycbcrConvertFmt:convertYcbcrFmt
+                                         ycbcrRawCodes:convertYcbcrRawCodes
+                                        ycbcrFullRange:convertYcbcrFullRange
                                         ycbcrPlane1Rel:(convertYcbcrFmt ? p1Rel : 0ULL)
                                         ycbcrPlane1Bpr:(convertYcbcrFmt ? plane1Bpr : 0u)
                                      ycbcrPlane1Height:(convertYcbcrFmt ? plane1Height : 0u)
@@ -45510,7 +45705,8 @@ static NSString *nm_v2_msl_cache_path(NSString *cacheKeyArgs, NSData *sourceUtf8
         id<MTLFunction> wrapped = [self _nmV2WrapAppleFunction:appleFn functionType:fnType sourceName:"newFunctionWithGLESIR:inputsDescription:"];
         if (wrapped) return wrapped;
     }
-    return [self _nmV2NewFunctionWithRawGLESIR:ir functionType:fnType];
+    id<MTLFunction> rawFn = [self _nmV2NewFunctionWithRawGLESIR:ir functionType:fnType];
+    return rawFn;
 }
 - (id<MTLFunction>)newFunctionWithGLESIR:(void *)ir functionType:(MTLFunctionType)fnType {
     Class superCls = nm_v2_device_superclass();
@@ -47403,6 +47599,9 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
         SEL glModeSel = sel_registerName("openGLModeEnabled");
         if ([descriptor respondsToSelector:glModeSel]) {
             openGLModeEnabled = ((BOOL (*)(id, SEL))objc_msgSend)(descriptor, glModeSel);
+        }
+        if (!openGLModeEnabled && vsFn && vsFn->_glirBitcodeType == 3u) {
+            openGLModeEnabled = YES;
         }
     }
     uint8_t cacheDigest[16]{};
