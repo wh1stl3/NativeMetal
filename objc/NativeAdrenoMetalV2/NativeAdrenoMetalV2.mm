@@ -11063,6 +11063,9 @@ static void nm_v2_register_spi_protocols(void);
     NmV2ResourceInfo _gpuRotPhysView;  // Non-zero when rotated IOSurface uses GPU A2D rotation at present
     NMV2PhysRange _gpuRotPhysRange;    // Physical IOSurface range for _gpuRotPhysView (written only at present)
     uint8_t _gpuRotMode;               // 1=90, 2=180, 3=270 when backed by GPU-rotated IOSurface
+    uint32_t _gpuRotPhysWidth;
+    uint32_t _gpuRotPhysHeight;
+    uint32_t _gpuRotPhysBpr;
     NMV2IoSurfaceShadowRoot *_iosurfaceShadowRoot; // #510: non-nil when plane 0 is 64B-pitched shadow BO
     NMV2IoSurfaceShadowRoot *_plane1ShadowRoot;    // #510: non-nil when bi-planar plane 1 is shadow BO
     BOOL _ownsShadowRootRef; // YES only on top-level wrapper; NO on child views (parent keeps root alive)
@@ -13766,11 +13769,16 @@ static inline void nm_v2_append_texture_accesses(std::vector<NMV2CmdPhysAccess> 
     if (tex->_isBufferShadow) {
         nm_v2_sync_buffer_shadow_tex(tex);
     }
-    if (isWrite) {
+    {
         NMV2Texture *rotRoot = nm_v2_texture_gpu_rot_root(tex);
         if (rotRoot) {
-            out.push_back(NMV2CmdPhysAccess{nil, NMV2PhysRange{}, NmV2ResourceInfo{}, YES, NO, rotRoot});
-            return;
+            if (isWrite) {
+                out.push_back(NMV2CmdPhysAccess{nil, NMV2PhysRange{}, NmV2ResourceInfo{}, YES, NO, rotRoot});
+                return;
+            } else if (rotRoot->_gpuRotPhysRange.byteExtent > 0ULL && rotRoot->_gpuRotPhysView.token_id != 0) {
+                out.push_back(NMV2CmdPhysAccess{nil, rotRoot->_gpuRotPhysRange, rotRoot->_gpuRotPhysView, NO});
+                return;
+            }
         }
     }
     const BOOL syncDirect = isWrite && nm_v2_is_ws_linear_iosurface_write(tex);
@@ -17529,40 +17537,54 @@ static void nm_v2_decode_pvrtc1_rgba8(const uint8_t *src, uint32_t width, uint32
 }
 - (BOOL)_packA740Descriptor:(uint32_t[16])outDwords {
     if (!outDwords || !_desc || _res.gpu_va == 0) return NO;
-    if (_cachedA740DescState.load(std::memory_order_acquire) == 2u && _cachedA740DescGpuVa == _res.gpu_va) {
+    NMV2Texture *rotRoot = nm_v2_texture_gpu_rot_root(self);
+    const BOOL useRotPhys = (rotRoot && rotRoot->_gpuRotPhysView.gpu_va != 0ULL &&
+                             rotRoot->_gpuRotPhysWidth != 0u && rotRoot->_gpuRotPhysHeight != 0u);
+    const uint64_t descKeyVa = useRotPhys ? rotRoot->_gpuRotPhysView.gpu_va : _res.gpu_va;
+    if (_cachedA740DescState.load(std::memory_order_acquire) == 2u && _cachedA740DescGpuVa == descKeyVa) {
         memcpy(outDwords, _cachedA740Descriptor, sizeof(_cachedA740Descriptor));
         return YES;
     }
     NmA740TextureDescParams p{};
-    p.gpu_va = (_layout == NM_LAYOUT_UBWC_4 && _ubwcFlagVa != 0ULL && _ubwcPixelVa != 0ULL)
-        ? _ubwcPixelVa
-        : _res.gpu_va;
-    p.plane1_gpu_va = _plane1Res.gpu_va;
-    if (_layout == NM_LAYOUT_UBWC_4 && _ubwcFlagVa != 0ULL) {
-        p.ubwc_flag_va = _ubwcFlagVa;
-        p.ubwc_flag_pitch = _ubwcFlagPitch;
-        p.ubwc_flag_array_pitch = _ubwcFlagArrayPitch;
+    if (useRotPhys) {
+        // Apple M4 rotated-IOSurface semantics: shaders sample the physical plane, while
+        // render-pass color attachments draw into the logical twin.
+        p.gpu_va = rotRoot->_gpuRotPhysView.gpu_va;
+        p.width = rotRoot->_gpuRotPhysWidth;
+        p.height = rotRoot->_gpuRotPhysHeight;
+        p.stride_bytes = rotRoot->_gpuRotPhysBpr;
+        p.layout = NM_LAYOUT_LINEAR;
+    } else {
+        p.gpu_va = (_layout == NM_LAYOUT_UBWC_4 && _ubwcFlagVa != 0ULL && _ubwcPixelVa != 0ULL)
+            ? _ubwcPixelVa
+            : _res.gpu_va;
+        if (_layout == NM_LAYOUT_UBWC_4 && _ubwcFlagVa != 0ULL) {
+            p.ubwc_flag_va = _ubwcFlagVa;
+            p.ubwc_flag_pitch = _ubwcFlagPitch;
+            p.ubwc_flag_array_pitch = _ubwcFlagArrayPitch;
+        }
+        p.width = _hwDescWidth ? _hwDescWidth : (uint32_t)_desc.width;
+        p.height = _hwDescHeight ? _hwDescHeight : (uint32_t)_desc.height;
+        p.stride_bytes = _hwDescStride ? _hwDescStride : (uint32_t)_bytesPerRow;
+        p.layout = _layout;
     }
-    p.width = _hwDescWidth ? _hwDescWidth : (uint32_t)_desc.width;
-    p.height = _hwDescHeight ? _hwDescHeight : (uint32_t)_desc.height;
+    p.plane1_gpu_va = _plane1Res.gpu_va;
     p.depth_or_layers =
         (_desc.textureType == MTLTextureType3D)
             ? (uint32_t)(_desc.depth ? _desc.depth : 1)
             : (uint32_t)nm_v2_total_slices_for_desc(_desc);
-    p.stride_bytes = _hwDescStride ? _hwDescStride : (uint32_t)_bytesPerRow;
     p.plane1_stride_bytes = (uint32_t)_plane1BytesPerRow;
     p.mip_levels = _hwDescMips ? _hwDescMips : (uint32_t)(_desc.mipmapLevelCount ? _desc.mipmapLevelCount : 1);
     const uint32_t hwSamples = nm_v2_tex_hw_sample_count(self);
     p.sample_count = hwSamples;
     p.pixel_format = _nmPixelFormat ? _nmPixelFormat : nm_v2_map_mtl_pixel_format((uint64_t)_desc.pixelFormat);
-    p.layout = _layout;
     p.tex_type = nm_v2_map_tex_type(_desc.textureType);
     if (hwSamples == 1u && p.tex_type == NM_A740_TEX_2D_MS) {
         p.tex_type = NM_A740_TEX_2D;
     }
     const BOOL needsExplicitArrayPitch =
         (p.depth_or_layers > 1u) || (p.tex_type == NM_A740_TEX_3D) ||
-        (p.tex_type == NM_A740_TEX_CUBE) || (_layout != NM_LAYOUT_LINEAR);
+        (p.tex_type == NM_A740_TEX_CUBE) || (p.layout != NM_LAYOUT_LINEAR);
     p.array_pitch_bytes = needsExplicitArrayPitch ? _layerSizeBytes : 0u;
     p.chroma_midpoint_x = 1;
     p.chroma_midpoint_y = 1;
@@ -17576,7 +17598,7 @@ static void nm_v2_decode_pvrtc1_rgba8(const uint8_t *src, uint32_t width, uint32
     if (_cachedA740DescState.compare_exchange_strong(expected, 1u, std::memory_order_acq_rel,
                                                      std::memory_order_relaxed)) {
         memcpy(_cachedA740Descriptor, localDesc, sizeof(localDesc));
-        _cachedA740DescGpuVa = _res.gpu_va;
+        _cachedA740DescGpuVa = descKeyVa;
         _cachedA740DescState.store(2u, std::memory_order_release);
     }
     memcpy(outDwords, localDesc, sizeof(localDesc));
@@ -17720,8 +17742,10 @@ static void nm_v2_decode_pvrtc1_rgba8(const uint8_t *src, uint32_t width, uint32
                                    _rootRes.token_kind, _rootRes.token_flags);
         }
         if (_gpuRotPhysView.token_id != 0) {
-            nm_v2_resource_destroy(dev, _gpuRotPhysView.token_id, _gpuRotPhysView.token_generation,
-                                   _gpuRotPhysView.token_kind, _gpuRotPhysView.token_flags);
+            if (_gpuRotPhysView.token_id != _res.token_id) {
+                nm_v2_resource_destroy(dev, _gpuRotPhysView.token_id, _gpuRotPhysView.token_generation,
+                                       _gpuRotPhysView.token_kind, _gpuRotPhysView.token_flags);
+            }
             _gpuRotPhysView = NmV2ResourceInfo{};
         }
         if (_retiredWsLinearRes.token_id != 0 && _retiredWsLinearRes.token_id != _res.token_id &&
@@ -37564,10 +37588,14 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
                 if (!tex) return YES;
                 const uint32_t tdSlot = texDescSlots ? (uint32_t)texDescSlots[t] : (uint32_t)(NM_A740_SLOT_TEXTURE_BASE + t);
                 uint32_t *dstDesc = slotPtr(tdSlot);
+                NMV2Texture *rotRoot = nm_v2_texture_gpu_rot_root(tex);
+                const BOOL useRotPhys = (rotRoot && rotRoot->_gpuRotPhysView.gpu_va != 0ULL &&
+                                         rotRoot->_gpuRotPhysWidth != 0u && rotRoot->_gpuRotPhysHeight != 0u);
+                const uint64_t descKeyVa = useRotPhys ? rotRoot->_gpuRotPhysView.gpu_va : tex->_res.gpu_va;
                 BOOL packedOk = NO;
                 if (tex->_cachedA740DescState.load(std::memory_order_acquire) == 2u &&
-                    tex->_cachedA740DescGpuVa == tex->_res.gpu_va &&
-                    tex->_res.gpu_va != 0ULL) {
+                    tex->_cachedA740DescGpuVa == descKeyVa &&
+                    descKeyVa != 0ULL) {
                     memcpy(dstDesc, tex->_cachedA740Descriptor, sizeof(tex->_cachedA740Descriptor));
                     packedOk = YES;
                 } else {
@@ -37613,7 +37641,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
                     nm_v2_append_texture_accesses(_slots->scratchPhysAcc, tex, texWritable);
                 }
                 const uint8_t tw = texWritable ? 1u : 0u;
-                pushRef(tex->_res, tw);
+                pushRef((rotRoot && rotRoot->_gpuRotPhysView.token_id != 0) ? rotRoot->_gpuRotPhysView : tex->_res, tw);
                 if (tex->_plane1Res.token_id != 0) pushRef(tex->_plane1Res, tw);
                 return YES;
             };
@@ -42829,6 +42857,75 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
         IOSurfaceRemoveValue(iosurface, CFSTR("Opd2404Ubwc4"));
     }
 
+    const BOOL p0GpuRotReadOnlyEligible =
+        (p0RotMode != 0u) &&
+        (rawDescRot != 0u) &&
+        !bindBiPlanarYCbCr &&
+        !sDisableGpuRotPresent &&
+        p0PhysAligned &&
+        (p0Bpp == 4u || p0Bpp == 8u) &&
+        nm_v2_is_strict_ro_texture_usage(desc.usage);
+    if (p0GpuRotReadOnlyEligible) {
+        const NSUInteger expPhysW = (p0RotMode == 1u || p0RotMode == 3u) ? desc.height : desc.width;
+        const NSUInteger expPhysH = (p0RotMode == 1u || p0RotMode == 3u) ? desc.width : desc.height;
+        if (expPhysW == planeWidth && expPhysH == planeHeight) {
+            int32_t rootRc = NM_V2_OK;
+            NMV2IoSurfaceRoot *root = [st _acquireIoSurfaceRootForDevice:(id<MTLDevice>)self
+                                                               iosurface:iosurface
+                                                         pageAlignedBase:pageAlignedBase
+                                                           totalPinBytes:totalPinBytes
+                                                             iosurfaceId:surfId
+                                                             pixelFormat:fmt
+                                                                   width:(uint32_t)planeWidth
+                                                                  height:(uint32_t)planeHeight
+                                                             strideBytes:(uint32_t)bpr
+                                                         wantGpuReadOnly:YES
+                                                                   outRc:&rootRc
+                                                        outAliasConflict:nullptr];
+            if (root) {
+                NmV2ResourceInfo physView{};
+                const int32_t pvRc = nm_v2_resource_create_view(
+                    st->_dev, root->_res.token_id, root->_res.token_generation,
+                    root->_res.token_kind, root->_res.token_flags,
+                    NM_RES_EXTERNAL_IOSURFACE, planeOffsetFromPage, planeBytes,
+                    fmt, (uint32_t)planeWidth, (uint32_t)planeHeight,
+                    (uint32_t)bpr, &physView);
+                if (pvRc == NM_V2_OK && physView.token_id != 0 &&
+                    physView.gpu_va != 0ULL && (physView.gpu_va & 0x3FULL) == 0ULL) {
+                    st->_diagDirectIoSurfaceImports.fetch_add(1ULL, std::memory_order_relaxed);
+                    NMV2Texture *tex = [[NMV2Texture alloc] init];
+                    tex->_device = (id<MTLDevice>)self;
+                    tex->_backendBox = st->_backendBox;
+                    tex->_res = physView;
+                    tex->_iosurfaceRoot = root;
+                    nm_v2_inherit_iosurface_root_vmobj(p0PhysRange, root);
+                    tex->_physRange = p0PhysRange;
+                    tex->_gpuRotPhysView = physView;
+                    tex->_gpuRotPhysRange = p0PhysRange;
+                    tex->_gpuRotMode = p0RotMode;
+                    tex->_gpuRotPhysWidth = (uint32_t)planeWidth;
+                    tex->_gpuRotPhysHeight = (uint32_t)planeHeight;
+                    tex->_gpuRotPhysBpr = (uint32_t)bpr;
+                    tex->_desc = [desc copy];
+                    tex->_hwSampleCount = 1u;
+                    CFRetain(iosurface);
+                    tex->_iosurface = iosurface;
+                    tex->_iosurfacePlane = plane;
+                    tex->_rotation = rawDescRot;
+                    tex->_bytesPerRow = bpr;
+                    tex->_bytesPerImage = (NSUInteger)planeBytes;
+                    tex->_bufferOffset = (NSUInteger)planeOffsetFromPage;
+                    tex->_nmPixelFormat = fmt;
+                    tex->_layout = NM_LAYOUT_LINEAR;
+                    tex->_gpuReadOnly = YES;
+                    nm_v2_init_swizzle_from_channels(desc.swizzle, tex->_swizzle);
+                    return tex;
+                }
+                [st _releaseIoSurfaceRoot:root];
+            }
+        }
+    }
+
     if (p0GpuRotEligible) {
         const NSUInteger expPhysW = (p0RotMode == 1u || p0RotMode == 3u) ? desc.height : desc.width;
         const NSUInteger expPhysH = (p0RotMode == 1u || p0RotMode == 3u) ? desc.width : desc.height;
@@ -42918,6 +43015,9 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
                         tex->_gpuRotPhysView = physView;
                         tex->_gpuRotPhysRange = p0PhysRange;
                         tex->_gpuRotMode = p0RotMode;
+                        tex->_gpuRotPhysWidth = (uint32_t)planeWidth;
+                        tex->_gpuRotPhysHeight = (uint32_t)planeHeight;
+                        tex->_gpuRotPhysBpr = (uint32_t)bpr;
                         tex->_desc = [desc copy];
                         tex->_hwSampleCount = 1u;
                         CFRetain(iosurface);
