@@ -40569,6 +40569,9 @@ static inline BOOL nm_v2_caller_is_renderbox(const void *retAddr) {
 }
 
 - (BOOL)supportsTextureSampleCount:(NSUInteger)sampleCount {
+    if (nm_v2_single_sample_enabled(nm_v2_state_chip_id(nm_v2_state(self)))) {
+        return sampleCount == 1;
+    }
     return sampleCount == 1 || sampleCount == 2 || sampleCount == 4;
 }
 
@@ -47140,7 +47143,7 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
     ext2.vs_driver_param_offset_vec4 = vsFn->_vsDriverParamOffsetVec4;
     ext2.vs_driver_param_dwords = vsFn->_vsDriverParamDwords;
     if (vsFn->_vsWritesPsize) ext2.ext2_flags |= NM_V2_RP_EXT2_HAS_PSIZE;
-    if (descriptor.isAlphaToCoverageEnabled) ext2.ext2_flags |= NM_V2_RP_EXT2_ALPHA_TO_COVERAGE;
+    if (descriptor.isAlphaToCoverageEnabled && sampleCount > 1u) ext2.ext2_flags |= NM_V2_RP_EXT2_ALPHA_TO_COVERAGE;
     if (descriptor.isAlphaToOneEnabled) ext2.ext2_flags |= NM_V2_RP_EXT2_ALPHA_TO_ONE;
     if (!descriptor.isRasterizationEnabled) ext2.ext2_flags |= NM_V2_RP_EXT2_RASTER_DISCARD;
     ext2.reserved0 = fsFn->_fsOutputConstMask;
