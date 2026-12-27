@@ -11066,6 +11066,7 @@ static void nm_v2_register_spi_protocols(void);
     uint32_t _gpuRotPhysWidth;
     uint32_t _gpuRotPhysHeight;
     uint32_t _gpuRotPhysBpr;
+    uint16_t _gpuRotPhysLayout;
     NMV2IoSurfaceShadowRoot *_iosurfaceShadowRoot; // #510: non-nil when plane 0 is 64B-pitched shadow BO
     NMV2IoSurfaceShadowRoot *_plane1ShadowRoot;    // #510: non-nil when bi-planar plane 1 is shadow BO
     BOOL _ownsShadowRootRef; // YES only on top-level wrapper; NO on child views (parent keeps root alive)
@@ -17553,7 +17554,7 @@ static void nm_v2_decode_pvrtc1_rgba8(const uint8_t *src, uint32_t width, uint32
         p.width = rotRoot->_gpuRotPhysWidth;
         p.height = rotRoot->_gpuRotPhysHeight;
         p.stride_bytes = rotRoot->_gpuRotPhysBpr;
-        p.layout = NM_LAYOUT_LINEAR;
+        p.layout = (rotRoot->_gpuRotPhysLayout != 0u) ? rotRoot->_gpuRotPhysLayout : NM_LAYOUT_LINEAR;
     } else {
         p.gpu_va = (_layout == NM_LAYOUT_UBWC_4 && _ubwcFlagVa != 0ULL && _ubwcPixelVa != 0ULL)
             ? _ubwcPixelVa
@@ -42850,13 +42851,6 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
         }
     }
 
-    if (p0RotMode != 0u && !nm_v2_is_strict_ro_texture_usage(desc.usage)) {
-        // Rotated IOSurface writes target the linear physical plane directly; clear any
-        // prior portrait UBWC4 companion tag so future wraps never reuse stale UBWC data.
-        IOSurfaceRemoveValue(iosurface, CFSTR("Opd2404UbwcSurfId"));
-        IOSurfaceRemoveValue(iosurface, CFSTR("Opd2404Ubwc4"));
-    }
-
     const BOOL p0GpuRotReadOnlyEligible =
         (p0RotMode != 0u) &&
         (rawDescRot != 0u) &&
@@ -42870,58 +42864,159 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
         const NSUInteger expPhysH = (p0RotMode == 1u || p0RotMode == 3u) ? desc.width : desc.height;
         if (expPhysW == planeWidth && expPhysH == planeHeight) {
             int32_t rootRc = NM_V2_OK;
-            NMV2IoSurfaceRoot *root = [st _acquireIoSurfaceRootForDevice:(id<MTLDevice>)self
-                                                               iosurface:iosurface
-                                                         pageAlignedBase:pageAlignedBase
-                                                           totalPinBytes:totalPinBytes
-                                                             iosurfaceId:surfId
-                                                             pixelFormat:fmt
-                                                                   width:(uint32_t)planeWidth
-                                                                  height:(uint32_t)planeHeight
-                                                             strideBytes:(uint32_t)bpr
-                                                         wantGpuReadOnly:YES
-                                                                   outRc:&rootRc
-                                                        outAliasConflict:nullptr];
-            if (root) {
-                NmV2ResourceInfo physView{};
-                const int32_t pvRc = nm_v2_resource_create_view(
-                    st->_dev, root->_res.token_id, root->_res.token_generation,
-                    root->_res.token_kind, root->_res.token_flags,
-                    NM_RES_EXTERNAL_IOSURFACE, planeOffsetFromPage, planeBytes,
-                    fmt, (uint32_t)planeWidth, (uint32_t)planeHeight,
-                    (uint32_t)bpr, &physView);
-                if (pvRc == NM_V2_OK && physView.token_id != 0 &&
-                    physView.gpu_va != 0ULL && (physView.gpu_va & 0x3FULL) == 0ULL) {
-                    st->_diagDirectIoSurfaceImports.fetch_add(1ULL, std::memory_order_relaxed);
-                    NMV2Texture *tex = [[NMV2Texture alloc] init];
-                    tex->_device = (id<MTLDevice>)self;
-                    tex->_backendBox = st->_backendBox;
-                    tex->_res = physView;
-                    tex->_iosurfaceRoot = root;
-                    nm_v2_inherit_iosurface_root_vmobj(p0PhysRange, root);
-                    tex->_physRange = p0PhysRange;
-                    tex->_gpuRotPhysView = physView;
-                    tex->_gpuRotPhysRange = p0PhysRange;
-                    tex->_gpuRotMode = p0RotMode;
-                    tex->_gpuRotPhysWidth = (uint32_t)planeWidth;
-                    tex->_gpuRotPhysHeight = (uint32_t)planeHeight;
-                    tex->_gpuRotPhysBpr = (uint32_t)bpr;
-                    tex->_desc = [desc copy];
-                    tex->_hwSampleCount = 1u;
-                    CFRetain(iosurface);
-                    tex->_iosurface = iosurface;
-                    tex->_iosurfacePlane = plane;
-                    tex->_rotation = rawDescRot;
-                    tex->_bytesPerRow = bpr;
-                    tex->_bytesPerImage = (NSUInteger)planeBytes;
-                    tex->_bufferOffset = (NSUInteger)planeOffsetFromPage;
-                    tex->_nmPixelFormat = fmt;
-                    tex->_layout = NM_LAYOUT_LINEAR;
-                    tex->_gpuReadOnly = YES;
-                    nm_v2_init_swizzle_from_channels(desc.swizzle, tex->_swizzle);
-                    return tex;
+            NMV2IoSurfaceRoot *root = nil;
+            NmV2ResourceInfo physView{};
+            uint16_t physLayout = NM_LAYOUT_LINEAR;
+            uint32_t physBpr = (uint32_t)bpr;
+            uint64_t physBytes = planeBytes;
+            uint64_t physOffset = planeOffsetFromPage;
+            NMV2PhysRange effRotPhysRange = p0PhysRange;
+
+            // Fast path: reuse paired WC UBWC4 companion for rotated read-only IOSurface consumers.
+            NmA740Ubwc4Layout rotUbwcLayout{};
+            if (planeCount <= 1u && plane == 0u && planeOffsetFromPage == 0ULL &&
+                (fmt == NM_FMT_BGRA8_UNORM || fmt == NM_FMT_BGRA8_UNORM_SRGB) &&
+                nm_a740_compute_ubwc4_layout((uint32_t)planeWidth, (uint32_t)planeHeight,
+                                             fmt, 1u, 1u, 1u, &rotUbwcLayout) == NM_EMIT_OK) {
+                uint32_t pairedCompId = 0u;
+                BOOL ubwcHintKnown = NO, ubwcHintIsUbwc4 = NO;
+                uint32_t ubwcHintCompId = 0u;
+                if (surfId != 0u) {
+                    ubwcHintKnown = [st _lookupCachedIoSurfaceUbwcHintForId:surfId
+                                                            pageAlignedBase:pageAlignedBase
+                                                              totalPinBytes:totalPinBytes
+                                                                 outIsUbwc4:&ubwcHintIsUbwc4
+                                                             outCompanionId:&ubwcHintCompId];
                 }
-                [st _releaseIoSurfaceRoot:root];
+                if (ubwcHintKnown && ubwcHintCompId != 0u) {
+                    pairedCompId = ubwcHintCompId;
+                } else {
+                    CFTypeRef compIdVal = IOSurfaceCopyValue(iosurface, CFSTR("Opd2404UbwcSurfId"));
+                    if (compIdVal) {
+                        int64_t tmpId = 0;
+                        if (CFGetTypeID(compIdVal) == CFNumberGetTypeID() &&
+                            CFNumberGetValue((CFNumberRef)compIdVal, kCFNumberSInt64Type, &tmpId) &&
+                            tmpId > 0 && tmpId <= (int64_t)UINT32_MAX) {
+                            pairedCompId = (uint32_t)tmpId;
+                        }
+                        CFRelease(compIdVal);
+                    }
+                }
+                if (pairedCompId != 0u) {
+                    IOSurfaceRef compSurf = [st _copyCachedUbwcCompanionSurfaceForAnchorId:surfId companionId:pairedCompId];
+                    if (!compSurf) {
+                        compSurf = IOSurfaceLookup((IOSurfaceID)pairedCompId);
+                    }
+                    if (compSurf &&
+                        IOSurfaceGetWidth(compSurf) == planeWidth &&
+                        IOSurfaceGetHeight(compSurf) == planeHeight &&
+                        IOSurfaceGetAllocSize(compSurf) >= rotUbwcLayout.total_bo_bytes) {
+                        const uint64_t compAddr = (uint64_t)(uintptr_t)IOSurfaceGetBaseAddress(compSurf);
+                        const size_t compAlloc = IOSurfaceGetAllocSize(compSurf);
+                        if (compAddr != 0ULL && (compAddr & 4095ULL) == 0ULL &&
+                            compAlloc >= rotUbwcLayout.total_bo_bytes) {
+                            const uint64_t compPinBytes = ((uint64_t)compAlloc + 4095ULL) & ~4095ULL;
+                            NMV2IoSurfaceRoot *compRoot = [st _acquireIoSurfaceRootForDevice:(id<MTLDevice>)self
+                                                                                   iosurface:compSurf
+                                                                             pageAlignedBase:compAddr
+                                                                               totalPinBytes:compPinBytes
+                                                                                 iosurfaceId:pairedCompId
+                                                                                 pixelFormat:fmt
+                                                                                       width:(uint32_t)planeWidth
+                                                                                      height:(uint32_t)planeHeight
+                                                                                 strideBytes:rotUbwcLayout.pixel_pitch
+                                                                             wantGpuReadOnly:YES
+                                                                                   wantUbwc4:YES
+                                                                                       outRc:&rootRc
+                                                                            outAliasConflict:nullptr];
+                            if (compRoot) {
+                                NmV2ResourceInfo compView{};
+                                const int32_t cvRc = nm_v2_resource_create_view_with_layout(
+                                    st->_dev, compRoot->_res.token_id, compRoot->_res.token_generation,
+                                    compRoot->_res.token_kind, compRoot->_res.token_flags,
+                                    NM_RES_EXTERNAL_IOSURFACE, NM_LAYOUT_UBWC_4,
+                                    0ULL, compRoot->_res.size_bytes, fmt,
+                                    (uint32_t)planeWidth, (uint32_t)planeHeight,
+                                    rotUbwcLayout.pixel_pitch, &compView);
+                                if (cvRc == NM_V2_OK && compView.token_id != 0 &&
+                                    compView.gpu_va != 0ULL && (compView.gpu_va & 0x3FULL) == 0ULL) {
+                                    [st _attachUbwcAnchorSurface:iosurface toRoot:compRoot];
+                                    root = compRoot;
+                                    physView = compView;
+                                    physLayout = NM_LAYOUT_UBWC_4;
+                                    physBpr = rotUbwcLayout.pixel_pitch;
+                                    physBytes = rotUbwcLayout.total_bo_bytes;
+                                    physOffset = 0ULL;
+                                    effRotPhysRange = nm_v2_make_phys_range(
+                                        pairedCompId, 0ULL, compAddr, 0ULL, rotUbwcLayout.total_bo_bytes);
+                                } else {
+                                    [st _releaseIoSurfaceRoot:compRoot];
+                                }
+                            }
+                        }
+                    }
+                    if (compSurf) CFRelease(compSurf);
+                }
+            }
+
+            if (!root) {
+                root = [st _acquireIoSurfaceRootForDevice:(id<MTLDevice>)self
+                                                iosurface:iosurface
+                                          pageAlignedBase:pageAlignedBase
+                                            totalPinBytes:totalPinBytes
+                                              iosurfaceId:surfId
+                                              pixelFormat:fmt
+                                                    width:(uint32_t)planeWidth
+                                                   height:(uint32_t)planeHeight
+                                              strideBytes:(uint32_t)bpr
+                                          wantGpuReadOnly:YES
+                                                    outRc:&rootRc
+                                         outAliasConflict:nullptr];
+                if (root) {
+                    const int32_t pvRc = nm_v2_resource_create_view(
+                        st->_dev, root->_res.token_id, root->_res.token_generation,
+                        root->_res.token_kind, root->_res.token_flags,
+                        NM_RES_EXTERNAL_IOSURFACE, planeOffsetFromPage, planeBytes,
+                        fmt, (uint32_t)planeWidth, (uint32_t)planeHeight,
+                        (uint32_t)bpr, &physView);
+                    if (!(pvRc == NM_V2_OK && physView.token_id != 0 &&
+                          physView.gpu_va != 0ULL && (physView.gpu_va & 0x3FULL) == 0ULL)) {
+                        [st _releaseIoSurfaceRoot:root];
+                        root = nil;
+                    }
+                }
+            }
+
+            if (root) {
+                st->_diagDirectIoSurfaceImports.fetch_add(1ULL, std::memory_order_relaxed);
+                NMV2Texture *tex = [[NMV2Texture alloc] init];
+                tex->_device = (id<MTLDevice>)self;
+                tex->_backendBox = st->_backendBox;
+                tex->_res = physView;
+                tex->_iosurfaceRoot = root;
+                nm_v2_inherit_iosurface_root_vmobj(effRotPhysRange, root);
+                tex->_physRange = effRotPhysRange;
+                tex->_gpuRotPhysView = physView;
+                tex->_gpuRotPhysRange = effRotPhysRange;
+                tex->_gpuRotMode = p0RotMode;
+                tex->_gpuRotPhysWidth = (uint32_t)planeWidth;
+                tex->_gpuRotPhysHeight = (uint32_t)planeHeight;
+                tex->_gpuRotPhysBpr = physBpr;
+                tex->_gpuRotPhysLayout = physLayout;
+                tex->_desc = [desc copy];
+                tex->_hwSampleCount = 1u;
+                CFRetain(iosurface);
+                tex->_iosurface = iosurface;
+                tex->_iosurfacePlane = plane;
+                tex->_rotation = rawDescRot;
+                tex->_bytesPerRow = physBpr;
+                tex->_bytesPerImage = (NSUInteger)physBytes;
+                tex->_bufferOffset = (NSUInteger)physOffset;
+                tex->_nmPixelFormat = fmt;
+                tex->_layout = physLayout;
+                tex->_gpuReadOnly = YES;
+                nm_v2_init_swizzle_from_channels(desc.swizzle, tex->_swizzle);
+                return tex;
             }
         }
     }
@@ -42931,113 +43026,310 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
         const NSUInteger expPhysH = (p0RotMode == 1u || p0RotMode == 3u) ? desc.width : desc.height;
         if (expPhysW == planeWidth && expPhysH == planeHeight) {
             int32_t rootRc = NM_V2_OK;
-            NMV2IoSurfaceRoot *root = [st _acquireIoSurfaceRootForDevice:(id<MTLDevice>)self
-                                                               iosurface:iosurface
-                                                         pageAlignedBase:pageAlignedBase
-                                                           totalPinBytes:totalPinBytes
-                                                             iosurfaceId:surfId
-                                                             pixelFormat:fmt
-                                                                   width:(uint32_t)planeWidth
-                                                                  height:(uint32_t)planeHeight
-                                                             strideBytes:(uint32_t)bpr
-                                                         wantGpuReadOnly:NO
-                                                                   outRc:&rootRc
-                                                        outAliasConflict:nullptr];
-            if (root && ((root->_gpuAccessMask & 2u) != 0u)) {
-                uint64_t viewBytes = planeBytes;
-                if (planeCount <= 1 && planeHeight <= (size_t)(UINT64_MAX - 3u)) {
-                    const uint64_t alignedH = ((uint64_t)planeHeight + 3ULL) & ~3ULL;
-                    if (bpr > 0 && alignedH <= UINT64_MAX / (uint64_t)bpr) {
-                        const uint64_t gmemPaddedBytes = (uint64_t)bpr * alignedH;
-                        if (gmemPaddedBytes > planeBytes &&
-                            gmemPaddedBytes <= planeRegionLimit &&
-                            planeOffsetFromPage <= root->_res.size_bytes &&
-                            gmemPaddedBytes <= root->_res.size_bytes - planeOffsetFromPage) {
-                            viewBytes = gmemPaddedBytes;
-                        }
+            NMV2IoSurfaceRoot *root = nil;
+            NmV2ResourceInfo physView{};
+            uint16_t physLayout = NM_LAYOUT_LINEAR;
+            uint32_t physBpr = (uint32_t)bpr;
+            NMV2PhysRange effRotPhysRange = p0PhysRange;
+
+            // Prefer UBWC 4.0 WC companion for physical rotated scanout target (cuts A2D/DPU BW dramatically).
+            const int rotUbwcMode = nm_v2_dpu_ubwc_scanout_mode(st->_dev);
+            const BOOL rotIsWs = nm_v2_is_window_server_proc();
+            const BOOL rotNativePanel = (planeWidth == 1600u && planeHeight == 2560u);
+            const BOOL rotFourCCOk = (surfFourCC == 0x26424741u || surfFourCC == 0x42475241u);
+            NmA740Ubwc4Layout rotUbwcLayout{};
+            if (rotUbwcMode != 0 && !nm_v2_is_replayd_proc() &&
+                (rotIsWs || rotNativePanel) && rotFourCCOk &&
+                planeCount <= 1u && plane == 0u && planeOffsetFromPage == 0ULL &&
+                (fmt == NM_FMT_BGRA8_UNORM || fmt == NM_FMT_BGRA8_UNORM_SRGB) &&
+                nm_a740_compute_ubwc4_layout((uint32_t)planeWidth, (uint32_t)planeHeight,
+                                             fmt, 1u, 1u, 1u, &rotUbwcLayout) == NM_EMIT_OK &&
+                rotUbwcLayout.total_bo_bytes <= (32ULL << 20)) {
+                uint32_t pairedCompId = 0u;
+                CFTypeRef compIdVal = IOSurfaceCopyValue(iosurface, CFSTR("Opd2404UbwcSurfId"));
+                if (compIdVal) {
+                    int64_t tmpId = 0;
+                    if (CFGetTypeID(compIdVal) == CFNumberGetTypeID() &&
+                        CFNumberGetValue((CFNumberRef)compIdVal, kCFNumberSInt64Type, &tmpId) &&
+                        tmpId > 0 && tmpId <= (int64_t)UINT32_MAX) {
+                        pairedCompId = (uint32_t)tmpId;
                     }
+                    CFRelease(compIdVal);
                 }
-                NmV2ResourceInfo physView{};
-                const int32_t pvRc = nm_v2_resource_create_view(
-                    st->_dev, root->_res.token_id, root->_res.token_generation,
-                    root->_res.token_kind, root->_res.token_flags,
-                    NM_RES_EXTERNAL_IOSURFACE, planeOffsetFromPage, viewBytes,
-                    fmt, (uint32_t)planeWidth, (uint32_t)planeHeight,
-                    (uint32_t)bpr, &physView);
-                if (pvRc == NM_V2_OK && physView.token_id != 0 &&
-                    physView.gpu_va != 0ULL && (physView.gpu_va & 0x3FULL) == 0ULL) {
-                    const uint64_t logicalBpr = (((uint64_t)desc.width * (uint64_t)p0Bpp) + 63ULL) & ~63ULL;
-                    const uint64_t alignedLogH = ((uint64_t)desc.height + 3ULL) & ~3ULL;
-                    const uint64_t logicalBytes = logicalBpr * alignedLogH;
-                    const uint64_t allocBytes = (logicalBytes + pageMask) & ~pageMask;
-                    NmV2ResourceInfo logicalRes{};
-                    uint64_t poolEpoch = 0ULL;
-                    BOOL fromPool = [st _popOwnedBoForKind:NM_RES_TEXTURE_2D
-                                                allocBytes:allocBytes
-                                                    layout:NM_LAYOUT_LINEAR
-                                               pixelFormat:fmt
-                                                     width:(uint32_t)desc.width
-                                                    height:(uint32_t)desc.height
-                                               strideBytes:(uint32_t)logicalBpr
-                                               sampleCount:1u
-                                                   outInfo:&logicalRes
-                                                  outEpoch:&poolEpoch];
-                    int32_t logRc = NM_V2_OK;
-                    if (!fromPool) {
-                        logRc = nm_v2_resource_alloc_with_layout(
-                            st->_dev, NM_RES_TEXTURE_2D, allocBytes, 4096u, fmt, NM_LAYOUT_LINEAR,
-                            (uint32_t)desc.width, (uint32_t)desc.height, (uint32_t)logicalBpr,
-                            0ULL, &logicalRes);
-                        if (logRc == NM_V2_OK) {
-                            poolEpoch = [st _currentOwnedBoPoolEpoch];
+                if (pairedCompId != 0u) {
+                    IOSurfaceRef compSurf = [st _copyCachedUbwcCompanionSurfaceForAnchorId:surfId companionId:pairedCompId];
+                    if (!compSurf) {
+                        compSurf = IOSurfaceLookup((IOSurfaceID)pairedCompId);
+                    }
+                    if (compSurf &&
+                        IOSurfaceGetWidth(compSurf) == planeWidth &&
+                        IOSurfaceGetHeight(compSurf) == planeHeight &&
+                        IOSurfaceGetAllocSize(compSurf) >= rotUbwcLayout.total_bo_bytes) {
+                        const uint64_t compAddr = (uint64_t)(uintptr_t)IOSurfaceGetBaseAddress(compSurf);
+                        const size_t compAlloc = IOSurfaceGetAllocSize(compSurf);
+                        if (compAddr != 0ULL && (compAddr & 4095ULL) == 0ULL &&
+                            compAlloc >= rotUbwcLayout.total_bo_bytes) {
+                            const uint64_t compPinBytes = ((uint64_t)compAlloc + 4095ULL) & ~4095ULL;
+                            NMV2IoSurfaceRoot *compRoot = [st _acquireIoSurfaceRootForDevice:(id<MTLDevice>)self
+                                                                                   iosurface:compSurf
+                                                                             pageAlignedBase:compAddr
+                                                                               totalPinBytes:compPinBytes
+                                                                                 iosurfaceId:pairedCompId
+                                                                                 pixelFormat:fmt
+                                                                                       width:(uint32_t)planeWidth
+                                                                                      height:(uint32_t)planeHeight
+                                                                                 strideBytes:rotUbwcLayout.pixel_pitch
+                                                                             wantGpuReadOnly:NO
+                                                                                   wantUbwc4:YES
+                                                                                       outRc:&rootRc
+                                                                            outAliasConflict:nullptr];
+                            if (compRoot && ((compRoot->_gpuAccessMask & 2u) != 0u)) {
+                                NmV2ResourceInfo compView{};
+                                const int32_t cvRc = nm_v2_resource_create_view_with_layout(
+                                    st->_dev, compRoot->_res.token_id, compRoot->_res.token_generation,
+                                    compRoot->_res.token_kind, compRoot->_res.token_flags,
+                                    NM_RES_EXTERNAL_IOSURFACE, NM_LAYOUT_UBWC_4,
+                                    0ULL, compRoot->_res.size_bytes, fmt,
+                                    (uint32_t)planeWidth, (uint32_t)planeHeight,
+                                    rotUbwcLayout.pixel_pitch, &compView);
+                                if (cvRc == NM_V2_OK && compView.token_id != 0 &&
+                                    compView.gpu_va != 0ULL && (compView.gpu_va & 0x3FULL) == 0ULL) {
+                                    [st _attachUbwcAnchorSurface:iosurface toRoot:compRoot];
+                                    root = compRoot;
+                                    physView = compView;
+                                    physLayout = NM_LAYOUT_UBWC_4;
+                                    physBpr = rotUbwcLayout.pixel_pitch;
+                                    effRotPhysRange = nm_v2_make_phys_range(
+                                        pairedCompId, 0ULL, compAddr, 0ULL, rotUbwcLayout.total_bo_bytes);
+                                } else {
+                                    [st _releaseIoSurfaceRoot:compRoot];
+                                }
+                            } else if (compRoot) {
+                                [st _releaseIoSurfaceRoot:compRoot];
+                            }
                         }
                     }
-                    if (logRc == NM_V2_OK && logicalRes.token_id != 0 && logicalRes.gpu_va != 0ULL) {
-                        static std::atomic<uint32_t> sGpuRotLogCnt{0};
-                        if (sGpuRotLogCnt.fetch_add(1u, std::memory_order_relaxed) < 8u) {
-                            nm_v2_diag_logf("rot_iosurf_gpu %lux%lu->%zux%zu bpr=%zu lbpr=%llu rot=%lu mode=%u fmt=%u pool=%d",
-                                            (unsigned long)desc.width, (unsigned long)desc.height,
-                                            planeWidth, planeHeight, bpr,
-                                            (unsigned long long)logicalBpr,
-                                            (unsigned long)rawDescRot, (unsigned)p0RotMode,
-                                            (unsigned)fmt, fromPool ? 1 : 0);
+                    if (compSurf) CFRelease(compSurf);
+                }
+                if (!root && rotIsWs &&
+                    nm_v2_link_scanout_address(st->_dev, pageAlignedBase, 0, 0, 0, 0, 0, 0, 0, 0) == NM_V2_OK) {
+                    NSDictionary *compProps = @{
+                        (__bridge NSString *)kIOSurfaceWidth: @(planeWidth),
+                        (__bridge NSString *)kIOSurfaceHeight: @(planeHeight),
+                        (__bridge NSString *)kIOSurfaceBytesPerElement: @(4u),
+                        (__bridge NSString *)kIOSurfaceBytesPerRow: @(rotUbwcLayout.pixel_pitch),
+                        (__bridge NSString *)kIOSurfaceAllocSize: @(rotUbwcLayout.total_bo_bytes),
+                        (__bridge NSString *)kIOSurfacePixelFormat: @(0x42475241u),
+                        (__bridge NSString *)kIOSurfaceCacheMode: @(kIOMapWriteCombineCache),
+#if !TARGET_OS_IPHONE
+                        @"IOSurfaceIsGlobal": @YES,
+#endif
+                    };
+                    IOSurfaceRef compSurf = IOSurfaceCreate((__bridge CFDictionaryRef)compProps);
+                    if (compSurf) {
+                        const uint32_t compId = IOSurfaceGetID(compSurf);
+                        uint64_t compAddr = 0ULL;
+                        size_t compAlloc = 0;
+                        if (compId != 0u && IOSurfaceLock(compSurf, 0, nullptr) == kIOReturnSuccess) {
+                            void *compBase = IOSurfaceGetBaseAddress(compSurf);
+                            compAlloc = IOSurfaceGetAllocSize(compSurf);
+                            if (compBase && rotUbwcLayout.flag_total_bytes <= (uint64_t)compAlloc) {
+                                memset(compBase, 0x1F, (size_t)rotUbwcLayout.flag_total_bytes);
+                                compAddr = (uint64_t)(uintptr_t)compBase;
+                            }
+                            IOSurfaceUnlock(compSurf, 0, nullptr);
                         }
-                        st->_diagDirectIoSurfaceImports.fetch_add(1ULL, std::memory_order_relaxed);
-                        NMV2Texture *tex = [[NMV2Texture alloc] init];
-                        tex->_device = (id<MTLDevice>)self;
-                        tex->_backendBox = st->_backendBox;
-                        tex->_res = logicalRes;
-                        tex->_ownedPoolEpoch = poolEpoch;
-                        tex->_ownedPoolAllocBytes = (logicalRes.size_bytes >= allocBytes)
-                            ? logicalRes.size_bytes : allocBytes;
-                        tex->_iosurfaceRoot = root;
-                        nm_v2_inherit_iosurface_root_vmobj(p0PhysRange, root);
-                        tex->_gpuRotPhysView = physView;
-                        tex->_gpuRotPhysRange = p0PhysRange;
-                        tex->_gpuRotMode = p0RotMode;
-                        tex->_gpuRotPhysWidth = (uint32_t)planeWidth;
-                        tex->_gpuRotPhysHeight = (uint32_t)planeHeight;
-                        tex->_gpuRotPhysBpr = (uint32_t)bpr;
-                        tex->_desc = [desc copy];
-                        tex->_hwSampleCount = 1u;
-                        CFRetain(iosurface);
-                        tex->_iosurface = iosurface;
-                        tex->_iosurfacePlane = plane;
-                        tex->_rotation = rawDescRot;
-                        tex->_bytesPerRow = (NSUInteger)logicalBpr;
-                        tex->_bytesPerImage = (NSUInteger)logicalBytes;
-                        tex->_bufferOffset = 0;
-                        tex->_nmPixelFormat = fmt;
-                        tex->_layout = NM_LAYOUT_LINEAR;
-                        tex->_gpuReadOnly = NO;
-                        nm_v2_init_swizzle_from_channels(desc.swizzle, tex->_swizzle);
-                        return tex;
+                        if (compAddr != 0ULL && (compAddr & 4095ULL) == 0ULL &&
+                            compAlloc >= rotUbwcLayout.total_bo_bytes) {
+                            const uint64_t compPinBytes = ((uint64_t)compAlloc + 4095ULL) & ~4095ULL;
+                            NMV2IoSurfaceRoot *compRoot = [st _acquireIoSurfaceRootForDevice:(id<MTLDevice>)self
+                                                                                   iosurface:compSurf
+                                                                             pageAlignedBase:compAddr
+                                                                               totalPinBytes:compPinBytes
+                                                                                 iosurfaceId:compId
+                                                                                 pixelFormat:fmt
+                                                                                       width:(uint32_t)planeWidth
+                                                                                      height:(uint32_t)planeHeight
+                                                                                 strideBytes:rotUbwcLayout.pixel_pitch
+                                                                             wantGpuReadOnly:NO
+                                                                                   wantUbwc4:YES
+                                                                                       outRc:&rootRc
+                                                                            outAliasConflict:nullptr];
+                            if (compRoot && ((compRoot->_gpuAccessMask & 2u) != 0u)) {
+                                const int32_t pairRc = nm_v2_link_scanout_address(
+                                    st->_dev, pageAlignedBase,
+                                    compRoot->_res.token_id, compRoot->_res.token_generation,
+                                    compRoot->_res.token_kind, compRoot->_res.token_flags,
+                                    (uint32_t)rotUbwcLayout.pixel_offset,
+                                    rotUbwcLayout.pixel_pitch,
+                                    rotUbwcLayout.flag_pitch,
+                                    (uint32_t)rotUbwcLayout.total_bo_bytes);
+                                if (pairRc == NM_V2_OK) {
+                                    NmV2ResourceInfo compView{};
+                                    const int32_t cvRc = nm_v2_resource_create_view_with_layout(
+                                        st->_dev, compRoot->_res.token_id, compRoot->_res.token_generation,
+                                        compRoot->_res.token_kind, compRoot->_res.token_flags,
+                                        NM_RES_EXTERNAL_IOSURFACE, NM_LAYOUT_UBWC_4,
+                                        0ULL, compRoot->_res.size_bytes, fmt,
+                                        (uint32_t)planeWidth, (uint32_t)planeHeight,
+                                        rotUbwcLayout.pixel_pitch, &compView);
+                                    if (cvRc == NM_V2_OK && compView.token_id != 0 &&
+                                        compView.gpu_va != 0ULL && (compView.gpu_va & 0x3FULL) == 0ULL) {
+                                        [st _attachUbwcAnchorSurface:iosurface toRoot:compRoot];
+                                        IOSurfaceSetValue(iosurface, CFSTR("Opd2404UbwcSurfId"),
+                                                          (__bridge CFNumberRef)@((int64_t)compId));
+                                        root = compRoot;
+                                        physView = compView;
+                                        physLayout = NM_LAYOUT_UBWC_4;
+                                        physBpr = rotUbwcLayout.pixel_pitch;
+                                        effRotPhysRange = nm_v2_make_phys_range(
+                                            compId, 0ULL, compAddr, 0ULL, rotUbwcLayout.total_bo_bytes);
+                                    } else {
+                                        [st _releaseIoSurfaceRoot:compRoot];
+                                    }
+                                } else {
+                                    [st _releaseIoSurfaceRoot:compRoot];
+                                }
+                            } else if (compRoot) {
+                                [st _releaseIoSurfaceRoot:compRoot];
+                            }
+                        }
+                        CFRelease(compSurf);
                     }
-                    nm_v2_resource_destroy(st->_dev, physView.token_id, physView.token_generation,
-                                           physView.token_kind, physView.token_flags);
                 }
             }
-            if (root) {
+
+            if (!root) {
+                // Falling back to linear physical write: clear any prior UBWC4 companion tag.
+                IOSurfaceRemoveValue(iosurface, CFSTR("Opd2404UbwcSurfId"));
+                IOSurfaceRemoveValue(iosurface, CFSTR("Opd2404Ubwc4"));
+                root = [st _acquireIoSurfaceRootForDevice:(id<MTLDevice>)self
+                                                iosurface:iosurface
+                                          pageAlignedBase:pageAlignedBase
+                                            totalPinBytes:totalPinBytes
+                                              iosurfaceId:surfId
+                                              pixelFormat:fmt
+                                                    width:(uint32_t)planeWidth
+                                                   height:(uint32_t)planeHeight
+                                              strideBytes:(uint32_t)bpr
+                                          wantGpuReadOnly:NO
+                                                    outRc:&rootRc
+                                         outAliasConflict:nullptr];
+                if (root && ((root->_gpuAccessMask & 2u) != 0u)) {
+                    uint64_t viewBytes = planeBytes;
+                    if (planeCount <= 1 && planeHeight <= (size_t)(UINT64_MAX - 3u)) {
+                        const uint64_t alignedH = ((uint64_t)planeHeight + 3ULL) & ~3ULL;
+                        if (bpr > 0 && alignedH <= UINT64_MAX / (uint64_t)bpr) {
+                            const uint64_t gmemPaddedBytes = (uint64_t)bpr * alignedH;
+                            if (gmemPaddedBytes > planeBytes &&
+                                gmemPaddedBytes <= planeRegionLimit &&
+                                planeOffsetFromPage <= root->_res.size_bytes &&
+                                gmemPaddedBytes <= root->_res.size_bytes - planeOffsetFromPage) {
+                                viewBytes = gmemPaddedBytes;
+                            }
+                        }
+                    }
+                    const int32_t pvRc = nm_v2_resource_create_view(
+                        st->_dev, root->_res.token_id, root->_res.token_generation,
+                        root->_res.token_kind, root->_res.token_flags,
+                        NM_RES_EXTERNAL_IOSURFACE, planeOffsetFromPage, viewBytes,
+                        fmt, (uint32_t)planeWidth, (uint32_t)planeHeight,
+                        (uint32_t)bpr, &physView);
+                    if (!(pvRc == NM_V2_OK && physView.token_id != 0 &&
+                          physView.gpu_va != 0ULL && (physView.gpu_va & 0x3FULL) == 0ULL)) {
+                        [st _releaseIoSurfaceRoot:root];
+                        root = nil;
+                    }
+                } else if (root) {
+                    [st _releaseIoSurfaceRoot:root];
+                    root = nil;
+                }
+            }
+
+            if (root && physView.token_id != 0 && physView.gpu_va != 0ULL) {
+                uint16_t logicalLayout = NM_LAYOUT_LINEAR;
+                uint64_t logicalBpr = (((uint64_t)desc.width * (uint64_t)p0Bpp) + 63ULL) & ~63ULL;
+                uint64_t alignedLogH = ((uint64_t)desc.height + 3ULL) & ~3ULL;
+                uint64_t logicalBytes = logicalBpr * alignedLogH;
+                uint64_t logicalLayerSize = 0ULL;
+                NmA740Tiled63Layout logTiled{};
+                if (nm_a740_compute_tiled63_layout((uint32_t)desc.width, (uint32_t)desc.height, fmt,
+                                                   1u, 1u, &logTiled) == NM_EMIT_OK &&
+                    logTiled.total_bo_bytes > 0ULL) {
+                    logicalLayout = NM_LAYOUT_TILED_6_3;
+                    logicalBpr = logTiled.pixel_pitch;
+                    logicalBytes = logTiled.total_bo_bytes;
+                    logicalLayerSize = logTiled.layer_size;
+                }
+                const uint64_t allocBytes = (logicalBytes + pageMask) & ~pageMask;
+                NmV2ResourceInfo logicalRes{};
+                uint64_t poolEpoch = 0ULL;
+                BOOL fromPool = [st _popOwnedBoForKind:NM_RES_TEXTURE_2D
+                                            allocBytes:allocBytes
+                                                layout:logicalLayout
+                                           pixelFormat:fmt
+                                                 width:(uint32_t)desc.width
+                                                height:(uint32_t)desc.height
+                                           strideBytes:(uint32_t)logicalBpr
+                                           sampleCount:1u
+                                               outInfo:&logicalRes
+                                              outEpoch:&poolEpoch];
+                int32_t logRc = NM_V2_OK;
+                if (!fromPool) {
+                    logRc = nm_v2_resource_alloc_with_layout(
+                        st->_dev, NM_RES_TEXTURE_2D, allocBytes, 4096u, fmt, logicalLayout,
+                        (uint32_t)desc.width, (uint32_t)desc.height, (uint32_t)logicalBpr,
+                        0ULL, &logicalRes);
+                    if (logRc == NM_V2_OK) {
+                        poolEpoch = [st _currentOwnedBoPoolEpoch];
+                    }
+                }
+                if (logRc == NM_V2_OK && logicalRes.token_id != 0 && logicalRes.gpu_va != 0ULL) {
+                    static std::atomic<uint32_t> sGpuRotLogCnt{0};
+                    if (sGpuRotLogCnt.fetch_add(1u, std::memory_order_relaxed) < 8u) {
+                        nm_v2_diag_logf("rot_iosurf_gpu %lux%lu->%zux%zu bpr=%u lbpr=%llu rot=%lu mode=%u fmt=%u log=%u phys=%u pool=%d",
+                                        (unsigned long)desc.width, (unsigned long)desc.height,
+                                        planeWidth, planeHeight, physBpr,
+                                        (unsigned long long)logicalBpr,
+                                        (unsigned long)rawDescRot, (unsigned)p0RotMode,
+                                        (unsigned)fmt, (unsigned)logicalLayout, (unsigned)physLayout,
+                                        fromPool ? 1 : 0);
+                    }
+                    st->_diagDirectIoSurfaceImports.fetch_add(1ULL, std::memory_order_relaxed);
+                    NMV2Texture *tex = [[NMV2Texture alloc] init];
+                    tex->_device = (id<MTLDevice>)self;
+                    tex->_backendBox = st->_backendBox;
+                    tex->_res = logicalRes;
+                    tex->_ownedPoolEpoch = poolEpoch;
+                    tex->_ownedPoolAllocBytes = (logicalRes.size_bytes >= allocBytes)
+                        ? logicalRes.size_bytes : allocBytes;
+                    tex->_iosurfaceRoot = root;
+                    nm_v2_inherit_iosurface_root_vmobj(effRotPhysRange, root);
+                    tex->_gpuRotPhysView = physView;
+                    tex->_gpuRotPhysRange = effRotPhysRange;
+                    tex->_gpuRotMode = p0RotMode;
+                    tex->_gpuRotPhysWidth = (uint32_t)planeWidth;
+                    tex->_gpuRotPhysHeight = (uint32_t)planeHeight;
+                    tex->_gpuRotPhysBpr = physBpr;
+                    tex->_gpuRotPhysLayout = physLayout;
+                    tex->_desc = [desc copy];
+                    tex->_hwSampleCount = 1u;
+                    CFRetain(iosurface);
+                    tex->_iosurface = iosurface;
+                    tex->_iosurfacePlane = plane;
+                    tex->_rotation = rawDescRot;
+                    tex->_bytesPerRow = (NSUInteger)logicalBpr;
+                    tex->_bytesPerImage = (NSUInteger)logicalBytes;
+                    tex->_layerSizeBytes = logicalLayerSize;
+                    tex->_bufferOffset = 0;
+                    tex->_nmPixelFormat = fmt;
+                    tex->_layout = logicalLayout;
+                    tex->_gpuReadOnly = NO;
+                    nm_v2_init_swizzle_from_channels(desc.swizzle, tex->_swizzle);
+                    return tex;
+                }
+                nm_v2_resource_destroy(st->_dev, physView.token_id, physView.token_generation,
+                                       physView.token_kind, physView.token_flags);
                 [st _releaseIoSurfaceRoot:root];
             }
         }
