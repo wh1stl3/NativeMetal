@@ -4110,8 +4110,10 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                         // FB-fetch passes in GMEM, while routing multi-tile (>4) persistent color,
                         // all-TILE6_3 multi-tile, heavy multi-tile 3D depth (>=16 draws), multi-tile
                         // HDR float, and A750 / NATIVE_METAL_PREFER_SYSMEM_1X=1 passes directly to SYSMEM.
+                        const bool is_a650_chip = (limits.chip_id == NM_ADRENO650_CHIP_ID);
+                        const bool is_a650_or_a740 = is_a650_chip || (limits.chip_id == NM_ADRENO740_CHIP_ID);
                         const bool a740_prefer_sysmem_1x =
-                            (limits.chip_id == NM_ADRENO740_CHIP_ID) &&
+                            is_a650_or_a740 &&
                             a740_prefer_sysmem_1x_active(limits.lrz_tracker != nullptr);
                         if (!preferGmem1x &&
                             (rp.sample_count ? rp.sample_count : 1u) == 1u &&
@@ -4405,7 +4407,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                                     return e && e[0] != '\0' && e[0] != '0';
                                 }();
                                 const bool a740_zero_draw_linear_multi_tile =
-                                    limits.chip_id == NM_ADRENO740_CHIP_ID && !sDisableZeroDrawSysmem &&
+                                    is_a650_or_a740 && !sDisableZeroDrawSysmem &&
                                     early_draw_count == 0u && plan.total_tiles > 1u &&
                                     has_stored_linear_color;
                                 const bool a740_3d_sysmem_1x =
@@ -4424,7 +4426,8 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                                 if (((is_a750_chip &&
                                       (has_tiled_or_ubwc || plan.total_tiles > 1u || small_1tile_linear_2d)) ||
                                      (a740_prefer_sysmem_1x &&
-                                      (has_tiled_or_ubwc || plan.total_tiles > 1u))) &&
+                                      (is_a650_chip ? (plan.total_tiles > 1u)
+                                                    : (has_tiled_or_ubwc || plan.total_tiles > 1u)))) &&
                                     !keep_a750_vsc_transient) {
                                     rp.render_mode = NM_RENDER_MODE_SYSMEM;
                                 } else if (!keep_a750_vsc_transient &&
@@ -5623,7 +5626,8 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                             atomic_update_max(g_fb_guard_max_draws, pass_draw_count);
                             atomic_update_max(g_fb_guard_max_barriers, fb_fetch_barrier_count);
                             bool fb_persistent_1x_ok = false;
-                            if (limits.chip_id == NM_ADRENO740_CHIP_ID &&
+                            if ((limits.chip_id == NM_ADRENO740_CHIP_ID ||
+                                 limits.chip_id == NM_ADRENO650_CHIP_ID) &&
                                 a740_prefer_sysmem_1x_active(limits.lrz_tracker != nullptr) &&
                                 (rp.sample_count ? rp.sample_count : 1u) == 1u &&
                                 gmem_active_tiles > 1u) {

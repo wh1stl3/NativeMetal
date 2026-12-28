@@ -110,6 +110,7 @@ enum FunctionCode : uint32_t {
     FN_INST_PHI = 16,
     FN_INST_ALLOCA = 19,
     FN_INST_LOAD = 20,
+    FN_INST_STORE_OLD = 24,
     FN_INST_EXTRACTVAL = 26,
     FN_INST_INSERTVAL = 27,
     FN_INST_CMP2 = 28,
@@ -1423,6 +1424,24 @@ private:
                         inst.is_volatile = is_vol;
                         inst.operands = {ptr};
                         return emit_inst(std::move(inst), true, false);
+                    }
+                    case FN_INST_STORE_OLD: {
+                        size_t idx = 0;
+                        uint32_t ptr = 0, ptr_tid = 0;
+                        if (!pop_val_and_type(rec.vals, idx, cur_vid, ptr, ptr_tid) || idx >= rec.vals.size()) {
+                            e = "INST_STORE_OLD malformed"; return false;
+                        }
+                        bool val_fwd = false;
+                        const uint32_t val = resolve_rel_val(cur_vid, rec.vals[idx++], val_fwd);
+                        const uint32_t align_enc = idx < rec.vals.size() ? static_cast<uint32_t>(rec.vals[idx++]) : 0;
+                        const bool is_vol = idx < rec.vals.size() ? (rec.vals[idx++] != 0) : false;
+                        AirInst inst;
+                        inst.kind = InstKind::Store;
+                        inst.type_id = 0;
+                        inst.alignment = align_enc ? (1u << (align_enc - 1u)) : 0;
+                        inst.is_volatile = is_vol;
+                        inst.operands = {ptr, val};
+                        return emit_inst(std::move(inst), false, false);
                     }
                     case FN_INST_STORE: {
                         size_t idx = 0;

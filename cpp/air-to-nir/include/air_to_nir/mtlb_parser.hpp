@@ -34,6 +34,7 @@ struct MtlbArchive {
     size_t slice_offset = 0;
     size_t slice_size = 0;
     std::vector<MtlbFunctionEntry> functions;
+    std::vector<uint32_t> name_order;
 
     const MtlbFunctionEntry *find_function(const std::string &name) const;
 };

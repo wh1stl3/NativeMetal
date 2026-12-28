@@ -391,6 +391,9 @@ uint32_t tex_format_cpp(uint16_t fmt) {
         case NM_FMT_RG8_SNORM:
         case NM_FMT_RG8_UINT:
         case NM_FMT_RG8_SINT:
+        case NM_FMT_YCBCR_420V:
+        case NM_FMT_YCBCR_420F:
+        case NM_FMT_YCBCR_P010:
         case NM_FMT_GBGR422:
         case NM_FMT_BGRG422:
         case NM_FMT_B5G6R5_UNORM:

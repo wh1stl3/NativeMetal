@@ -868,6 +868,64 @@ static const char *nm_v2_air_cache_dir(void) {
             }
         }
     });
+    if (sCacheEnabled && sCacheDir[0] != '\0') {
+        static dispatch_once_t sPruneOnce;
+        dispatch_once(&sPruneOnce, ^{
+            NSString *prunePath = [NSString stringWithUTF8String:sCacheDir];
+            if (!prunePath.length) return;
+            uint64_t capMB = 384ULL;
+            const char *capEnv = getenv("NATIVE_METAL_AIR_CACHE_MAX_MB");
+            if (capEnv && capEnv[0] != '\0') {
+                long v = strtol(capEnv, nullptr, 10);
+                if (v >= 32L && v <= 4096L) capMB = (uint64_t)v;
+            } else if ([prunePath hasPrefix:@"/private/var/tmp/NativeAdrenoMetal.cache"] ||
+                       [prunePath hasPrefix:@"/var/mobile/Library/Caches/com.apple.backboardd"] ||
+                       [prunePath hasPrefix:@"/private/var/mobile/Library/Caches/com.apple.backboardd"] ||
+                       [prunePath hasPrefix:@"/var/mobile/Library/Caches/com.apple.springboard"] ||
+                       [prunePath hasPrefix:@"/private/var/mobile/Library/Caches/com.apple.springboard"]) {
+                capMB = 768ULL;
+            }
+            const uint64_t capBytes = capMB * 1024ULL * 1024ULL;
+            dispatch_async(dispatch_get_global_queue(QOS_CLASS_BACKGROUND, 0), ^{
+                @autoreleasepool {
+                    NSFileManager *fm = [NSFileManager defaultManager];
+                    NSArray<NSURLResourceKey> *keys = @[NSURLIsRegularFileKey, NSURLFileSizeKey, NSURLContentModificationDateKey];
+                    NSDirectoryEnumerator<NSURL *> *en =
+                        [fm enumeratorAtURL:[NSURL fileURLWithPath:prunePath isDirectory:YES]
+                 includingPropertiesForKeys:keys
+                                    options:NSDirectoryEnumerationSkipsHiddenFiles
+                               errorHandler:nil];
+                    struct Entry { NSString *path; uint64_t size; NSTimeInterval mtime; };
+                    std::vector<Entry> entries;
+                    uint64_t total = 0;
+                    uint32_t scanned = 0;
+                    for (NSURL *u in en) {
+                        if (++scanned > 8192u) break;
+                        NSNumber *isReg = nil;
+                        if (![u getResourceValue:&isReg forKey:NSURLIsRegularFileKey error:nil] || !isReg.boolValue) continue;
+                        NSNumber *szNum = nil;
+                        NSDate *mtime = nil;
+                        [u getResourceValue:&szNum forKey:NSURLFileSizeKey error:nil];
+                        [u getResourceValue:&mtime forKey:NSURLContentModificationDateKey error:nil];
+                        uint64_t sz = szNum ? szNum.unsignedLongLongValue : 0ULL;
+                        total += sz;
+                        if (u.path.length) entries.push_back({u.path, sz, mtime ? mtime.timeIntervalSince1970 : 0.0});
+                    }
+                    if (total <= capBytes) return;
+                    std::sort(entries.begin(), entries.end(), [](const Entry &a, const Entry &b) {
+                        return a.mtime < b.mtime;
+                    });
+                    const uint64_t target = (capBytes * 3ULL) / 4ULL;
+                    for (const auto &e : entries) {
+                        if (total <= target) break;
+                        if (unlink(e.path.fileSystemRepresentation) == 0) {
+                            total = (total > e.size) ? (total - e.size) : 0ULL;
+                        }
+                    }
+                }
+            });
+        });
+    }
     return sCacheEnabled ? sCacheDir : nullptr;
 }
 
@@ -1869,6 +1927,14 @@ typedef NS_ENUM(uint8_t, NMV2IoSurfaceRootState) {
     IOSurfaceRef _ubwcAnchorSurface; // Original CAMetalLayer IOSurface paired with this UBWC4 companion root
     uint32_t _ubwcAnchorSurfaceId;   // v437: Cached IOSurfaceGetID(_ubwcAnchorSurface) for 0-trap UBWC hint lookup
     std::atomic<bool> _cpuMappedDirectly; // True if ever wrapped in MTLBuffer/bytesNoCopy -> disable P0-B1 cpu_tag skip
+    os_unfair_lock _gpuRotLock;
+    NmV2ResourceInfo _gpuRotLogicalRes;
+    uint32_t _gpuRotLogicalW;
+    uint32_t _gpuRotLogicalH;
+    uint32_t _gpuRotLogicalStride;
+    uint32_t _gpuRotLogicalFmt;
+    uint32_t _gpuRotLogicalLayout;
+    uint64_t _gpuRotLogicalBytes;
 }
 @end
 
@@ -1888,7 +1954,25 @@ static inline void nm_v2_untag_ubwc_companion_id(IOSurfaceRef anchor, uint32_t e
 }
 
 @implementation NMV2IoSurfaceRoot
+- (instancetype)init {
+    self = [super init];
+    if (self) {
+        _gpuRotLock = OS_UNFAIR_LOCK_INIT;
+    }
+    return self;
+}
 - (void)dealloc {
+    if (_gpuRotLogicalRes.token_id != 0) {
+        NmV2Device *rotDev = _backendBox ? _backendBox->_dev : nullptr;
+        if (rotDev) {
+            uint32_t rotDs = NM_V2_DESTROY_FREED;
+            nm_v2_resource_destroy_ex(rotDev, _gpuRotLogicalRes.token_id,
+                                      _gpuRotLogicalRes.token_generation,
+                                      _gpuRotLogicalRes.token_kind,
+                                      _gpuRotLogicalRes.token_flags, &rotDs);
+        }
+        _gpuRotLogicalRes = NmV2ResourceInfo{};
+    }
     uint32_t destroyStatus = NM_V2_DESTROY_FREED;
     if (_res.token_id != 0) {
         NmV2Device *dev = _backendBox ? _backendBox->_dev : nullptr;
@@ -3249,7 +3333,10 @@ static inline uint64_t nm_v2_owned_tex_pool_max_bytes(void) {
         // visible app groups; 192 MiB / 128 entries prevents pool thrashing on 16+ GiB macOS.
         return 192ULL * 1024ULL * 1024ULL;
     }
-    return 64ULL * 1024ULL * 1024ULL;
+    static BOOL sIsSb = NO;
+    static dispatch_once_t sSbOnce;
+    dispatch_once(&sSbOnce, ^{ const char *pn = getprogname(); sIsSb = (pn && strcmp(pn, "SpringBoard") == 0); });
+    return sIsSb ? (128ULL * 1024ULL * 1024ULL) : (64ULL * 1024ULL * 1024ULL);
 }
 static inline uint64_t nm_v2_owned_tex_pool_max_single_bytes(void) {
 #if TARGET_OS_OSX
@@ -3270,6 +3357,10 @@ static inline uint64_t nm_v2_owned_tex_pool_idle_ttl_ns(void) {
     if (nm_v2_is_window_server_proc()) {
         return nm_v2_is_xlarge_uma_macos() ? (10000ULL * 1000ULL * 1000ULL) : (8000ULL * 1000ULL * 1000ULL);
     }
+    static BOOL sIsSbTtl = NO;
+    static dispatch_once_t sSbTtlOnce;
+    dispatch_once(&sSbTtlOnce, ^{ const char *pn = getprogname(); sIsSbTtl = (pn && strcmp(pn, "SpringBoard") == 0); });
+    if (sIsSbTtl) return 4000ULL * 1000ULL * 1000ULL;
     return nm_v2_is_xlarge_uma_macos() ? (2000ULL * 1000ULL * 1000ULL) : (1500ULL * 1000ULL * 1000ULL);
 }
 static inline uint64_t nm_v2_volatile_idle_ttl_ns(void) {
@@ -9723,7 +9814,64 @@ nmv2_ios_root_unlocked:
                                         }
                                     }
                                 } else {
-                                    for (uint32_t x = 0u; x < w; ++x) {
+                                    uint32_t x = 0u;
+#if defined(__aarch64__)
+                                    const uint8x16_t vA = vdupq_n_u8(0xFFu);
+                                    if (rawCodes) {
+                                        for (; x + 16u <= w; x += 16u) {
+                                            uint8x16_t vY = vld1q_u8(yRow + x);
+                                            uint8x8x2_t vUV = vld2_u8(uvRow + x);
+                                            uint8x16_t vCb = vcombine_u8(vzip1_u8(vUV.val[0], vUV.val[0]),
+                                                                         vzip2_u8(vUV.val[0], vUV.val[0]));
+                                            uint8x16_t vCr = vcombine_u8(vzip1_u8(vUV.val[1], vUV.val[1]),
+                                                                         vzip2_u8(vUV.val[1], vUV.val[1]));
+                                            uint8x16x4_t px = { vCb, vY, vCr, vA };
+                                            vst4q_u8(dstRow + x * 4u, px);
+                                        }
+                                    } else {
+                                        const int16x8_t v128 = vdupq_n_s16(128);
+                                        const int16x8_t vYOff = fullRange ? vdupq_n_s16(0) : vdupq_n_s16(16);
+                                        const int32x4_t vCy = fullRange ? vdupq_n_s32(256) : vdupq_n_s32(298);
+                                        const int32x4_t vCrR = fullRange ? vdupq_n_s32(403) : vdupq_n_s32(459);
+                                        const int32x4_t vCbG = fullRange ? vdupq_n_s32(-48) : vdupq_n_s32(-55);
+                                        const int32x4_t vCrG = fullRange ? vdupq_n_s32(-120) : vdupq_n_s32(-136);
+                                        const int32x4_t vCbB = fullRange ? vdupq_n_s32(475) : vdupq_n_s32(541);
+                                        const int32x4_t vRnd = vdupq_n_s32(128);
+                                        for (; x + 16u <= w; x += 16u) {
+                                            uint8x16_t vY8 = vld1q_u8(yRow + x);
+                                            uint8x8x2_t vUV = vld2_u8(uvRow + x);
+                                            uint8x16_t vCb8 = vcombine_u8(vzip1_u8(vUV.val[0], vUV.val[0]),
+                                                                          vzip2_u8(vUV.val[0], vUV.val[0]));
+                                            uint8x16_t vCr8 = vcombine_u8(vzip1_u8(vUV.val[1], vUV.val[1]),
+                                                                          vzip2_u8(vUV.val[1], vUV.val[1]));
+                                            auto conv8 = [&](uint8x8_t y8, uint8x8_t cb8, uint8x8_t cr8,
+                                                             uint8x8_t &outB, uint8x8_t &outG, uint8x8_t &outR) {
+                                                int16x8_t c16 = vsubq_s16(vreinterpretq_s16_u16(vmovl_u8(y8)), vYOff);
+                                                int16x8_t d16 = vsubq_s16(vreinterpretq_s16_u16(vmovl_u8(cb8)), v128);
+                                                int16x8_t e16 = vsubq_s16(vreinterpretq_s16_u16(vmovl_u8(cr8)), v128);
+                                                int32x4_t cL = vmovl_s16(vget_low_s16(c16)), cH = vmovl_s16(vget_high_s16(c16));
+                                                int32x4_t dL = vmovl_s16(vget_low_s16(d16)), dH = vmovl_s16(vget_high_s16(d16));
+                                                int32x4_t eL = vmovl_s16(vget_low_s16(e16)), eH = vmovl_s16(vget_high_s16(e16));
+                                                int32x4_t yL = vmlaq_s32(vRnd, cL, vCy), yH = vmlaq_s32(vRnd, cH, vCy);
+                                                int32x4_t rL = vshrq_n_s32(vmlaq_s32(yL, eL, vCrR), 8);
+                                                int32x4_t rH = vshrq_n_s32(vmlaq_s32(yH, eH, vCrR), 8);
+                                                int32x4_t gL = vshrq_n_s32(vmlaq_s32(vmlaq_s32(yL, dL, vCbG), eL, vCrG), 8);
+                                                int32x4_t gH = vshrq_n_s32(vmlaq_s32(vmlaq_s32(yH, dH, vCbG), eH, vCrG), 8);
+                                                int32x4_t bL = vshrq_n_s32(vmlaq_s32(yL, dL, vCbB), 8);
+                                                int32x4_t bH = vshrq_n_s32(vmlaq_s32(yH, dH, vCbB), 8);
+                                                outR = vqmovun_s16(vcombine_s16(vqmovn_s32(rL), vqmovn_s32(rH)));
+                                                outG = vqmovun_s16(vcombine_s16(vqmovn_s32(gL), vqmovn_s32(gH)));
+                                                outB = vqmovun_s16(vcombine_s16(vqmovn_s32(bL), vqmovn_s32(bH)));
+                                            };
+                                            uint8x8_t bL, gL, rL, bH, gH, rH;
+                                            conv8(vget_low_u8(vY8), vget_low_u8(vCb8), vget_low_u8(vCr8), bL, gL, rL);
+                                            conv8(vget_high_u8(vY8), vget_high_u8(vCb8), vget_high_u8(vCr8), bH, gH, rH);
+                                            uint8x16x4_t px = { vcombine_u8(bL, bH), vcombine_u8(gL, gH), vcombine_u8(rL, rH), vA };
+                                            vst4q_u8(dstRow + x * 4u, px);
+                                        }
+                                    }
+#endif
+                                    for (; x < w; ++x) {
                                         const uint32_t uvi = (x >> 1) * 2u;
                                         const uint8_t y8 = yRow[x];
                                         const uint8_t cb8 = uvRow[uvi];
@@ -10905,9 +11053,91 @@ static dispatch_queue_t nm_v2_async_compile_queue(void) {
 // (capped at USER_INITIATED), matching Apple Metal's async completionHandler scheduling without an
 // ad-hoc semaphore throttle (which both under-utilizes CPU cores and causes libdispatch worker
 // overcommit when >N async compiles are queued).
+struct NMV2AsyncPipelinePool {
+    pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
+    pthread_cond_t cv = PTHREAD_COND_INITIALIZER;
+    std::vector<dispatch_block_t> queue;
+    uint32_t workersStarted = 0;
+    uint32_t maxWorkers = 0;
+
+    static uint32_t configuredWorkers() {
+        const char *env = getenv("NATIVE_METAL_ASYNC_PIPELINE_THREADS");
+        if (env && env[0] != '\0') {
+            int n = atoi(env);
+            if (n < 1) n = 1;
+            if (n > 6) n = 6;
+            return (uint32_t)n;
+        }
+        const char *prog = getprogname();
+        if (prog && (strcmp(prog, "backboardd") == 0 ||
+                     strcmp(prog, "SpringBoard") == 0 ||
+                     strcmp(prog, "iconservicesagent") == 0 ||
+                     strcmp(prog, "posterboard") == 0)) {
+            return 1u;
+        }
+        return 4u;
+    }
+
+    static void *workerMain(void *arg) {
+        auto *pool = static_cast<NMV2AsyncPipelinePool *>(arg);
+        pthread_setname_np("nmv2-pso");
+        for (;;) {
+            dispatch_block_t job = nil;
+            pthread_mutex_lock(&pool->mu);
+            while (pool->queue.empty()) {
+                pthread_cond_wait(&pool->cv, &pool->mu);
+            }
+            job = pool->queue.front();
+            pool->queue.erase(pool->queue.begin());
+            pthread_mutex_unlock(&pool->mu);
+            if (job) {
+                @autoreleasepool {
+                    job();
+                }
+            }
+        }
+        return nullptr;
+    }
+
+    void enqueue(dispatch_block_t block) {
+        if (!block) return;
+        dispatch_block_t copied = [block copy];
+        pthread_mutex_lock(&mu);
+        if (maxWorkers == 0u) maxWorkers = configuredWorkers();
+        if (workersStarted < maxWorkers &&
+            (workersStarted == 0u || !queue.empty())) {
+            pthread_attr_t attr;
+            if (pthread_attr_init(&attr) == 0) {
+                (void)pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+                // 4 MiB stack prevents GCD 512 KiB worker stack overflow during AIR->NIR->IR3 lowering.
+                (void)pthread_attr_setstacksize(&attr, 4u << 20);
+                (void)pthread_attr_set_qos_class_np(&attr, QOS_CLASS_USER_INITIATED, 0);
+                pthread_t tid;
+                if (pthread_create(&tid, &attr, &NMV2AsyncPipelinePool::workerMain, this) == 0) {
+                    ++workersStarted;
+                }
+                pthread_attr_destroy(&attr);
+            }
+        }
+        if (workersStarted == 0u) {
+            pthread_mutex_unlock(&mu);
+            dispatch_async(nm_v2_async_compile_queue(), copied);
+            return;
+        }
+        queue.push_back(copied);
+        pthread_cond_signal(&cv);
+        pthread_mutex_unlock(&mu);
+    }
+};
+
+static NMV2AsyncPipelinePool &nm_v2_async_pipeline_pool(void) {
+    static NMV2AsyncPipelinePool *sPool = new NMV2AsyncPipelinePool();
+    return *sPool;
+}
+
 static void nm_v2_dispatch_async_compile(dispatch_block_t block) {
     if (!block) return;
-    dispatch_async(nm_v2_async_compile_queue(), [block copy]);
+    nm_v2_async_pipeline_pool().enqueue(block);
 }
 
 static inline uint64_t nm_v2_next_trace_id(void) {
@@ -11131,6 +11361,7 @@ static void nm_v2_register_spi_protocols(void);
     uint32_t _gpuRotPhysHeight;
     uint32_t _gpuRotPhysBpr;
     uint16_t _gpuRotPhysLayout;
+    BOOL _gpuRotBorrowsRootLogical;
     NMV2IoSurfaceShadowRoot *_iosurfaceShadowRoot; // #510: non-nil when plane 0 is 64B-pitched shadow BO
     NMV2IoSurfaceShadowRoot *_plane1ShadowRoot;    // #510: non-nil when bi-planar plane 1 is shadow BO
     BOOL _ownsShadowRootRef; // YES only on top-level wrapper; NO on child views (parent keeps root alive)
@@ -13095,6 +13326,7 @@ static std::unordered_map<std::string, NMV2ProfAgg> &nm_v2_prof_map(void) {
     NSMutableArray<NMV2PendingPresent *> *_presentedDrawables;
     NMV2Texture *_wsSnapMirrorTex;
     NSMutableArray<NMV2Texture *> *_pendingGpuRotPresentTextures;
+    NSMutableArray<NMV2Texture *> *_pendingGpuRotDirtyTextures;
     NSMutableArray<NMV2PendingEventOp *> *_pendingEventWaits;
     NSMutableArray<NMV2PendingEventOp *> *_pendingEventSignals;
     NSMutableArray<NMV2CmdSegment *> *_segments;
@@ -13230,6 +13462,7 @@ static std::unordered_map<std::string, NMV2ProfAgg> &nm_v2_prof_map(void) {
 - (NSMutableDictionary *)userDictionary;
 - (void)configWithCommandBufferDescriptor:(MTLCommandBufferDescriptor *)descriptor;
 - (BOOL)_sealCurrentBatchSegment;
+- (void)_flushPendingGpuRotWrites;
 - (void)_emitPendingGpuRotPresents;
 - (BOOL)_recordCommandAccesses:(const std::vector<NMV2CmdPhysAccess> &)accesses
                     allowSplit:(BOOL)allowSplit
@@ -17854,7 +18087,7 @@ static void nm_v2_decode_pvrtc1_rgba8(const uint8_t *src, uint32_t width, uint32
         if (_smallSlab) {
             const NmV2ResourceInfo savedRes = _res;
             uint32_t sliceDestroyStatus = NM_V2_DESTROY_FREED;
-            if (_res.token_id != 0) {
+            if (_res.token_id != 0 && !_gpuRotBorrowsRootLogical) {
                 (void)nm_v2_resource_destroy_ex(dev, _res.token_id, _res.token_generation,
                                                 _res.token_kind, _res.token_flags, &sliceDestroyStatus);
                 _res.token_id = 0;
@@ -17873,7 +18106,7 @@ static void nm_v2_decode_pvrtc1_rgba8(const uint8_t *src, uint32_t width, uint32
                 }
             }
             _smallSlab = nil;
-        } else if (_res.token_id != 0) {
+        } else if (_res.token_id != 0 && !_gpuRotBorrowsRootLogical) {
             BOOL recycled = NO;
             if (_ownedPoolAllocBytes > 0ULL && _ownedPoolEpoch != 0ULL &&
                 !_heap && !_parentBuffer && !_parentTexture &&
@@ -26051,11 +26284,20 @@ static NMV2VideoLease *nm_v2_create_video_lease(NSArray *objects) NS_RETURNS_RET
             if (!_pendingGpuRotPresentTextures) {
                 _pendingGpuRotPresentTextures = [[NSMutableArray alloc] init];
             }
+            if (!_pendingGpuRotDirtyTextures) {
+                _pendingGpuRotDirtyTextures = [[NSMutableArray alloc] init];
+            }
             for (const NMV2CmdPhysAccess &a : accesses) {
                 if (a.gpuRotTex != nil && [a.gpuRotTex isKindOfClass:[NMV2Texture class]]) {
                     NMV2Texture *rotRoot = (NMV2Texture *)a.gpuRotTex;
                     if (![_pendingGpuRotPresentTextures containsObject:rotRoot]) {
                         [_pendingGpuRotPresentTextures addObject:rotRoot];
+                    }
+                    if (a.isWrite) {
+                        _hasExternalIosurfaceWrite = YES;
+                        if (![_pendingGpuRotDirtyTextures containsObject:rotRoot]) {
+                            [_pendingGpuRotDirtyTextures addObject:rotRoot];
+                        }
                     }
                     [_retainedObjects addObject:rotRoot];
                     _hasGpuCommands = YES;
@@ -28324,23 +28566,23 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
         }
     }
 }
-- (void)_emitPendingGpuRotPresents {
-    NSArray<NMV2Texture *> *rotTextures = nil;
+- (void)_flushPendingGpuRotWrites {
+    NSArray<NMV2Texture *> *dirty = nil;
     NMV2_LOCK(self) {
-        if (_committedFlag || !_batch || _pendingGpuRotPresentTextures.count == 0) return;
-        rotTextures = _pendingGpuRotPresentTextures;
-        _pendingGpuRotPresentTextures = nil;
+        if (_committedFlag || !_batch || _inRenderPass || _pendingGpuRotDirtyTextures.count == 0) return;
+        dirty = _pendingGpuRotDirtyTextures;
+        _pendingGpuRotDirtyTextures = nil;
     }
-    for (NMV2Texture *nmTex in rotTextures) {
+    for (NMV2Texture *nmTex in dirty) {
         if (!nmTex || nmTex->_res.token_id == 0 || nmTex->_gpuRotPhysView.token_id == 0 ||
             nmTex->_gpuRotMode == 0u) {
             continue;
         }
         if (nmTex->_gpuRotPhysRange.byteExtent > 0ULL) {
-            std::vector<NMV2CmdPhysAccess> presentAcc;
-            presentAcc.push_back(NMV2CmdPhysAccess{
+            std::vector<NMV2CmdPhysAccess> syncAcc;
+            syncAcc.push_back(NMV2CmdPhysAccess{
                 nil, nmTex->_gpuRotPhysRange, nmTex->_gpuRotPhysView, YES});
-            if (![self _recordCommandAccesses:presentAcc allowSplit:!_inRenderPass outDidSplit:nullptr]) {
+            if (![self _recordCommandAccesses:syncAcc allowSplit:YES outDidSplit:nullptr]) {
                 return;
             }
         }
@@ -28360,10 +28602,33 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
         if (rotRc != NM_V2_OK) {
             NMV2_LOCK(self) {
                 if (!_error) {
-                    _error = nm_make_error(rotRc, @"presentDrawable GPU A2D rotation blit failed");
+                    _error = nm_make_error(rotRc, @"render-pass boundary GPU A2D rotation blit failed");
                 }
             }
             return;
+        }
+    }
+}
+- (void)_emitPendingGpuRotPresents {
+    [self _flushPendingGpuRotWrites];
+    NSArray<NMV2Texture *> *rotTextures = nil;
+    NMV2_LOCK(self) {
+        if (_committedFlag || !_batch || _pendingGpuRotPresentTextures.count == 0) return;
+        rotTextures = _pendingGpuRotPresentTextures;
+        _pendingGpuRotPresentTextures = nil;
+    }
+    for (NMV2Texture *nmTex in rotTextures) {
+        if (!nmTex || nmTex->_res.token_id == 0 || nmTex->_gpuRotPhysView.token_id == 0 ||
+            nmTex->_gpuRotMode == 0u) {
+            continue;
+        }
+        if (nmTex->_gpuRotPhysRange.byteExtent > 0ULL) {
+            std::vector<NMV2CmdPhysAccess> presentAcc;
+            presentAcc.push_back(NMV2CmdPhysAccess{
+                nil, nmTex->_gpuRotPhysRange, nmTex->_gpuRotPhysView, YES});
+            if (![self _recordCommandAccesses:presentAcc allowSplit:!_inRenderPass outDidSplit:nullptr]) {
+                return;
+            }
         }
         const int32_t rc = nm_v2_batch_present_drawable(
             _batch,
@@ -28974,10 +29239,10 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
         BOOL hasCapWrite = NO;
         BOOL hasExtIosWrite = NO;
         BOOL hasPresentAtCommit = NO;
-        if (__builtin_expect(_hasDirectCaptureWrite || _hasExternalIosurfaceWrite, 0)) {
+        if (__builtin_expect(_hasDirectCaptureWrite || _hasExternalIosurfaceWrite || (_pendingGpuRotPresentTextures && _pendingGpuRotPresentTextures.count > 0), 0)) {
             NMV2_LOCK(self) {
                 hasCapWrite = _hasDirectCaptureWrite;
-                hasExtIosWrite = _hasExternalIosurfaceWrite;
+                hasExtIosWrite = _hasExternalIosurfaceWrite || (_pendingGpuRotPresentTextures.count > 0);
                 hasPresentAtCommit = (_presentedDrawables.count > 0);
             }
         }
@@ -29334,6 +29599,7 @@ static inline BOOL nm_v2_concurrent_cs_enabled(void) {
 }
 - (id<MTLComputeCommandEncoder>)computeCommandEncoderWithDispatchType:(MTLDispatchType)dispatchType {
     NM_CPUPROF_SCOPE(kNmProfCompEnc);
+    [self _flushPendingGpuRotWrites];
     NMV2ComputeCommandEncoder *enc = [[NMV2ComputeCommandEncoder alloc] init];
     enc->_cmdBuf = self;
     enc->_dispatchType = dispatchType;
@@ -29802,6 +30068,32 @@ static void nm_v2_copy_promoted_linear_to_ubwc(NMV2CommandBuffer *cb,
         return nil;
     }
 
+    BOOL needRotFlush = NO;
+    NMV2_LOCK(self) {
+        if (!_inRenderPass && _pendingGpuRotDirtyTextures.count > 0) {
+            id<MTLTexture> c0 = desc.colorAttachments[0].texture;
+            NMV2Texture *c0Tex = [c0 isKindOfClass:[NMV2Texture class]] ? (NMV2Texture *)c0 : nil;
+            const uint16_t c0Fmt = c0Tex
+                ? (c0Tex->_nmPixelFormat ? c0Tex->_nmPixelFormat
+                                         : nm_v2_map_mtl_pixel_format((uint64_t)c0Tex->_desc.pixelFormat))
+                : NM_FMT_NONE;
+            if (c0Tex && nm_v2_bytes_per_pixel(c0Fmt) >= 4u) {
+                NMV2Texture *c0Root = nm_v2_texture_gpu_rot_root(c0Tex);
+                for (NMV2Texture *dirtyTex in _pendingGpuRotDirtyTextures) {
+                    const MTLTextureUsage u = dirtyTex->_desc ? dirtyTex->_desc.usage : MTLTextureUsageUnknown;
+                    const BOOL shaderReadable = (u == MTLTextureUsageUnknown) || ((u & MTLTextureUsageShaderRead) != 0);
+                    if (dirtyTex != c0Root && shaderReadable) {
+                        needRotFlush = YES;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    if (needRotFlush) {
+        [self _flushPendingGpuRotWrites];
+    }
+
     NmV2RenderPassDesc rp{};
     // Phase 3 Layer 2: default to GMEM Binning & Resolve (breaking m2v's 0% GMEM wall).
     // Rust metal-plan safely auto-downgrades individual passes to SYSMEM ONLY when genuinely
@@ -29907,6 +30199,7 @@ static void nm_v2_copy_promoted_linear_to_ubwc(NMV2CommandBuffer *cb,
             NMV2Texture *mBase = tex;
             while (mBase->_parentTexture) mBase = mBase->_parentTexture;
             if (mBase->_layout == NM_LAYOUT_UBWC_4 && mBase->_iosurfaceRoot &&
+                mBase->_gpuRotMode == 0u &&
                 (mBase->_retiredWsLinearRes.token_id != 0ULL ||
                  mBase->_iosurfaceRoot->_ubwcAnchorSurface != nullptr)) {
                 _wsSnapMirrorTex = mBase;
@@ -42502,20 +42795,32 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
         plane1Fmt = (ycbcrFmt == NM_FMT_YCBCR_P010) ? NM_FMT_RG16_UNORM : NM_FMT_RG8_UNORM;
         p1PhysRange = nm_v2_make_phys_range(surfId, fallbackPtr, (uint64_t)(uintptr_t)plane1Base, p1Rel, p1Bytes, needVmObjQuery);
         if (ycbcrFmt == NM_FMT_YCBCR_420V || ycbcrFmt == NM_FMT_YCBCR_420F || ycbcrFmt == NM_FMT_YCBCR_P010) {
-            convertYcbcrFmt = ycbcrFmt;
-            convertYcbcrRawCodes = (rawMtlFmt == 540u || rawMtlFmt == 543u);
-            convertYcbcrFullRange = (surfFourCC == 0x34323066u /* 420f */ || surfFourCC == 0x78663230u /* xf20 */);
-            fmt = NM_FMT_BGRA8_UNORM;
-            bindBiPlanarYCbCr = NO;
+            const bool isRawCodes = (rawMtlFmt == 540u || rawMtlFmt == 543u);
+            const bool planesAligned = ((((uintptr_t)planeBase) & 63u) == 0u) &&
+                                       ((((uintptr_t)plane1Base) & 63u) == 0u) &&
+                                       ((bpr & 63u) == 0u) && ((plane1Bpr & 63u) == 0u);
+            if (isRawCodes && planesAligned && ycbcrFmt != NM_FMT_YCBCR_P010) {
+                /* Path A: zero-copy A650 TPL1 hardware bi-planar sampling (.r=Cr, .g=Y, .b=Cb, .a=1). */
+                convertYcbcrFmt = 0u;
+                convertYcbcrRawCodes = NO;
+                convertYcbcrFullRange = NO;
+                bindBiPlanarYCbCr = YES;
+            } else {
+                convertYcbcrFmt = ycbcrFmt;
+                convertYcbcrRawCodes = isRawCodes;
+                convertYcbcrFullRange = (surfFourCC == 0x34323066u /* 420f */ || surfFourCC == 0x78663230u /* xf20 */);
+                fmt = NM_FMT_BGRA8_UNORM;
+                bindBiPlanarYCbCr = NO;
+            }
         }
     }
 
     const NSUInteger rawDescRot = nm_v2_desc_rotation(desc);
-    const uint32_t p0Bpp = bindBiPlanarYCbCr
+    const uint32_t p0Bpp = (bindBiPlanarYCbCr || convertYcbcrFmt != 0u)
         ? ((ycbcrFmt == NM_FMT_YCBCR_P010) ? 2u : 1u)
         : nm_v2_bytes_per_pixel(fmt);
     const BOOL rotBppSupported = (p0Bpp == 1u || p0Bpp == 2u || p0Bpp == 4u || p0Bpp == 8u || p0Bpp == 16u);
-    const uint8_t p0RotMode = (!bindBiPlanarYCbCr && rotBppSupported)
+    const uint8_t p0RotMode = (!bindBiPlanarYCbCr && convertYcbcrFmt == 0u && rotBppSupported)
         ? nm_v2_resolve_iosurface_rot_mode(rawDescRot, (size_t)desc.width, (size_t)desc.height,
                                            planeWidth, planeHeight)
         : 0u;
@@ -42539,7 +42844,8 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
         !sDisableGpuRotPresent &&
         p0PhysAligned &&
         (p0Bpp == 4u || p0Bpp == 8u) &&
-        ((desc.usage & MTLTextureUsageRenderTarget) != 0);
+        (desc.usage == MTLTextureUsageUnknown ||
+         (desc.usage & (MTLTextureUsageRenderTarget | MTLTextureUsageShaderWrite)) != 0);
     BOOL p0NeedsShadow = (convertYcbcrFmt != 0u) || (p0RotMode != 0u) || !p0PhysAligned;
     BOOL p1NeedsShadow = bindBiPlanarYCbCr && nm_v2_plane_needs_shadow((uint64_t)plane1Bpr, p1OffPage);
 
@@ -43046,7 +43352,6 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
 
     const BOOL p0GpuRotReadOnlyEligible =
         (p0RotMode != 0u) &&
-        (rawDescRot != 0u) &&
         !bindBiPlanarYCbCr &&
         !sDisableGpuRotPresent &&
         p0PhysAligned &&
@@ -43150,6 +43455,53 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
                     }
                     if (compSurf) CFRelease(compSurf);
                 }
+                if (!root &&
+                    rotUbwcLayout.pixel_pitch == (uint32_t)bpr &&
+                    totalPinBytes >= rotUbwcLayout.total_bo_bytes &&
+                    (uint64_t)allocSize >= rotUbwcLayout.total_bo_bytes) {
+                    BOOL isInPlace = ubwcHintKnown && ubwcHintIsUbwc4;
+                    if (!isInPlace) {
+                        CFTypeRef taggedVal = IOSurfaceCopyValue(iosurface, CFSTR("Opd2404Ubwc4"));
+                        isInPlace = (taggedVal == kCFBooleanTrue);
+                        if (taggedVal) CFRelease(taggedVal);
+                    }
+                    if (isInPlace) {
+                        NMV2IoSurfaceRoot *ipRoot = [st _acquireIoSurfaceRootForDevice:(id<MTLDevice>)self
+                                                                             iosurface:iosurface
+                                                                       pageAlignedBase:pageAlignedBase
+                                                                         totalPinBytes:totalPinBytes
+                                                                           iosurfaceId:surfId
+                                                                           pixelFormat:fmt
+                                                                                 width:(uint32_t)planeWidth
+                                                                                height:(uint32_t)planeHeight
+                                                                           strideBytes:rotUbwcLayout.pixel_pitch
+                                                                       wantGpuReadOnly:YES
+                                                                             wantUbwc4:YES
+                                                                                 outRc:&rootRc
+                                                                      outAliasConflict:nullptr];
+                        if (ipRoot) {
+                            NmV2ResourceInfo ipView{};
+                            const int32_t ivRc = nm_v2_resource_create_view_with_layout(
+                                st->_dev, ipRoot->_res.token_id, ipRoot->_res.token_generation,
+                                ipRoot->_res.token_kind, ipRoot->_res.token_flags,
+                                NM_RES_EXTERNAL_IOSURFACE, NM_LAYOUT_UBWC_4,
+                                0ULL, ipRoot->_res.size_bytes, fmt,
+                                (uint32_t)planeWidth, (uint32_t)planeHeight,
+                                rotUbwcLayout.pixel_pitch, &ipView);
+                            if (ivRc == NM_V2_OK && ipView.token_id != 0 &&
+                                ipView.gpu_va != 0ULL && (ipView.gpu_va & 0x3FULL) == 0ULL) {
+                                root = ipRoot;
+                                physView = ipView;
+                                physLayout = NM_LAYOUT_UBWC_4;
+                                physBpr = rotUbwcLayout.pixel_pitch;
+                                physBytes = rotUbwcLayout.total_bo_bytes;
+                                physOffset = 0ULL;
+                            } else {
+                                [st _releaseIoSurfaceRoot:ipRoot];
+                            }
+                        }
+                    }
+                }
             }
 
             if (!root) {
@@ -43239,15 +43591,28 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
                                              fmt, 1u, 1u, 1u, &rotUbwcLayout) == NM_EMIT_OK &&
                 rotUbwcLayout.total_bo_bytes <= (32ULL << 20)) {
                 uint32_t pairedCompId = 0u;
-                CFTypeRef compIdVal = IOSurfaceCopyValue(iosurface, CFSTR("Opd2404UbwcSurfId"));
-                if (compIdVal) {
-                    int64_t tmpId = 0;
-                    if (CFGetTypeID(compIdVal) == CFNumberGetTypeID() &&
-                        CFNumberGetValue((CFNumberRef)compIdVal, kCFNumberSInt64Type, &tmpId) &&
-                        tmpId > 0 && tmpId <= (int64_t)UINT32_MAX) {
-                        pairedCompId = (uint32_t)tmpId;
+                BOOL ubwcHintKnown = NO, ubwcHintIsUbwc4 = NO;
+                uint32_t ubwcHintCompId = 0u;
+                if (surfId != 0u) {
+                    ubwcHintKnown = [st _lookupCachedIoSurfaceUbwcHintForId:surfId
+                                                            pageAlignedBase:pageAlignedBase
+                                                              totalPinBytes:totalPinBytes
+                                                                 outIsUbwc4:&ubwcHintIsUbwc4
+                                                             outCompanionId:&ubwcHintCompId];
+                }
+                if (ubwcHintKnown && ubwcHintCompId != 0u) {
+                    pairedCompId = ubwcHintCompId;
+                } else {
+                    CFTypeRef compIdVal = IOSurfaceCopyValue(iosurface, CFSTR("Opd2404UbwcSurfId"));
+                    if (compIdVal) {
+                        int64_t tmpId = 0;
+                        if (CFGetTypeID(compIdVal) == CFNumberGetTypeID() &&
+                            CFNumberGetValue((CFNumberRef)compIdVal, kCFNumberSInt64Type, &tmpId) &&
+                            tmpId > 0 && tmpId <= (int64_t)UINT32_MAX) {
+                            pairedCompId = (uint32_t)tmpId;
+                        }
+                        CFRelease(compIdVal);
                     }
-                    CFRelease(compIdVal);
                 }
                 if (pairedCompId != 0u) {
                     IOSurfaceRef compSurf = [st _copyCachedUbwcCompanionSurfaceForAnchorId:surfId companionId:pairedCompId];
@@ -43258,8 +43623,13 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
                         IOSurfaceGetWidth(compSurf) == planeWidth &&
                         IOSurfaceGetHeight(compSurf) == planeHeight &&
                         IOSurfaceGetAllocSize(compSurf) >= rotUbwcLayout.total_bo_bytes) {
-                        const uint64_t compAddr = (uint64_t)(uintptr_t)IOSurfaceGetBaseAddress(compSurf);
-                        const size_t compAlloc = IOSurfaceGetAllocSize(compSurf);
+                        uint64_t compAddr = 0ULL;
+                        size_t compAlloc = 0;
+                        if (IOSurfaceLock(compSurf, kIOSurfaceLockReadOnly, nullptr) == kIOReturnSuccess) {
+                            compAddr = (uint64_t)(uintptr_t)IOSurfaceGetBaseAddress(compSurf);
+                            compAlloc = IOSurfaceGetAllocSize(compSurf);
+                            IOSurfaceUnlock(compSurf, kIOSurfaceLockReadOnly, nullptr);
+                        }
                         if (compAddr != 0ULL && (compAddr & 4095ULL) == 0ULL &&
                             compAlloc >= rotUbwcLayout.total_bo_bytes) {
                             const uint64_t compPinBytes = ((uint64_t)compAlloc + 4095ULL) & ~4095ULL;
@@ -43304,8 +43674,12 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
                     }
                     if (compSurf) CFRelease(compSurf);
                 }
-                if (!root && rotIsWs &&
-                    nm_v2_link_scanout_address(st->_dev, pageAlignedBase, 0, 0, 0, 0, 0, 0, 0, 0) == NM_V2_OK) {
+                const BOOL rotFitsInPlace =
+                    (rotUbwcLayout.pixel_pitch == (uint32_t)bpr &&
+                     totalPinBytes >= rotUbwcLayout.total_bo_bytes &&
+                     (uint64_t)allocSize >= rotUbwcLayout.total_bo_bytes);
+                // Prefer WC UBWC4 companion (Branch C) via nm_v2_link_scanout_address (1-page anchor, zero RO conflict).
+                if (!root && rotIsWs && rotNativePanel) {
                     NSDictionary *compProps = @{
                         (__bridge NSString *)kIOSurfaceWidth: @(planeWidth),
                         (__bridge NSString *)kIOSurfaceHeight: @(planeHeight),
@@ -43315,82 +43689,135 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
                         (__bridge NSString *)kIOSurfacePixelFormat: @(0x42475241u),
                         (__bridge NSString *)kIOSurfaceCacheMode: @(kIOMapWriteCombineCache),
 #if !TARGET_OS_IPHONE
-                        @"IOSurfaceIsGlobal": @YES,
+                        @" IOSurfaceIsGlobal\: @YES,
 #endif
-                    };
-                    IOSurfaceRef compSurf = IOSurfaceCreate((__bridge CFDictionaryRef)compProps);
-                    if (compSurf) {
-                        const uint32_t compId = IOSurfaceGetID(compSurf);
-                        uint64_t compAddr = 0ULL;
-                        size_t compAlloc = 0;
-                        if (compId != 0u && IOSurfaceLock(compSurf, 0, nullptr) == kIOReturnSuccess) {
-                            void *compBase = IOSurfaceGetBaseAddress(compSurf);
-                            compAlloc = IOSurfaceGetAllocSize(compSurf);
-                            if (compBase && rotUbwcLayout.flag_total_bytes <= (uint64_t)compAlloc) {
-                                memset(compBase, 0x1F, (size_t)rotUbwcLayout.flag_total_bytes);
-                                compAddr = (uint64_t)(uintptr_t)compBase;
-                            }
-                            IOSurfaceUnlock(compSurf, 0, nullptr);
-                        }
-                        if (compAddr != 0ULL && (compAddr & 4095ULL) == 0ULL &&
-                            compAlloc >= rotUbwcLayout.total_bo_bytes) {
-                            const uint64_t compPinBytes = ((uint64_t)compAlloc + 4095ULL) & ~4095ULL;
-                            NMV2IoSurfaceRoot *compRoot = [st _acquireIoSurfaceRootForDevice:(id<MTLDevice>)self
-                                                                                   iosurface:compSurf
-                                                                             pageAlignedBase:compAddr
-                                                                               totalPinBytes:compPinBytes
-                                                                                 iosurfaceId:compId
-                                                                                 pixelFormat:fmt
-                                                                                       width:(uint32_t)planeWidth
-                                                                                      height:(uint32_t)planeHeight
-                                                                                 strideBytes:rotUbwcLayout.pixel_pitch
-                                                                             wantGpuReadOnly:NO
-                                                                                   wantUbwc4:YES
-                                                                                       outRc:&rootRc
-                                                                            outAliasConflict:nullptr];
-                            if (compRoot && ((compRoot->_gpuAccessMask & 2u) != 0u)) {
-                                const int32_t pairRc = nm_v2_link_scanout_address(
-                                    st->_dev, pageAlignedBase,
-                                    compRoot->_res.token_id, compRoot->_res.token_generation,
-                                    compRoot->_res.token_kind, compRoot->_res.token_flags,
-                                    (uint32_t)rotUbwcLayout.pixel_offset,
-                                    rotUbwcLayout.pixel_pitch,
-                                    rotUbwcLayout.flag_pitch,
-                                    (uint32_t)rotUbwcLayout.total_bo_bytes);
-                                if (pairRc == NM_V2_OK) {
-                                    NmV2ResourceInfo compView{};
-                                    const int32_t cvRc = nm_v2_resource_create_view_with_layout(
-                                        st->_dev, compRoot->_res.token_id, compRoot->_res.token_generation,
-                                        compRoot->_res.token_kind, compRoot->_res.token_flags,
-                                        NM_RES_EXTERNAL_IOSURFACE, NM_LAYOUT_UBWC_4,
-                                        0ULL, compRoot->_res.size_bytes, fmt,
-                                        (uint32_t)planeWidth, (uint32_t)planeHeight,
-                                        rotUbwcLayout.pixel_pitch, &compView);
-                                    if (cvRc == NM_V2_OK && compView.token_id != 0 &&
-                                        compView.gpu_va != 0ULL && (compView.gpu_va & 0x3FULL) == 0ULL) {
-                                        [st _attachUbwcAnchorSurface:iosurface toRoot:compRoot];
-                                        IOSurfaceSetValue(iosurface, CFSTR("Opd2404UbwcSurfId"),
-                                                          (__bridge CFNumberRef)@((int64_t)compId));
-                                        root = compRoot;
-                                        physView = compView;
-                                        physLayout = NM_LAYOUT_UBWC_4;
-                                        physBpr = rotUbwcLayout.pixel_pitch;
-                                        effRotPhysRange = nm_v2_make_phys_range(
-                                            compId, 0ULL, compAddr, 0ULL, rotUbwcLayout.total_bo_bytes);
-                                    } else {
-                                        [st _releaseIoSurfaceRoot:compRoot];
-                                    }
-                                } else {
-                                    [st _releaseIoSurfaceRoot:compRoot];
-                                }
-                            } else if (compRoot) {
-                                [st _releaseIoSurfaceRoot:compRoot];
-                            }
-                        }
-                        CFRelease(compSurf);
-                    }
-                }
-            }
+ };
+ IOSurfaceRef compSurf = IOSurfaceCreate((__bridge CFDictionaryRef)compProps);
+ if (compSurf) {
+ const uint32_t compId = IOSurfaceGetID(compSurf);
+ uint64_t compAddr = 0ULL;
+ size_t compAlloc = 0;
+ if (compId != 0u && IOSurfaceLock(compSurf, 0, nullptr) == kIOReturnSuccess) {
+ void *compBase = IOSurfaceGetBaseAddress(compSurf);
+ compAlloc = IOSurfaceGetAllocSize(compSurf);
+ if (compBase && rotUbwcLayout.flag_total_bytes <= (uint64_t)compAlloc) {
+ memset(compBase, 0x1F, (size_t)rotUbwcLayout.flag_total_bytes);
+ compAddr = (uint64_t)(uintptr_t)compBase;
+ }
+ IOSurfaceUnlock(compSurf, 0, nullptr);
+ }
+ if (compAddr != 0ULL && (compAddr & 4095ULL) == 0ULL &&
+ compAlloc >= rotUbwcLayout.total_bo_bytes) {
+ const uint64_t compPinBytes = ((uint64_t)compAlloc + 4095ULL) & ~4095ULL;
+ NMV2IoSurfaceRoot *compRoot = [st _acquireIoSurfaceRootForDevice:(id<MTLDevice>)self
+ iosurface:compSurf
+ pageAlignedBase:compAddr
+ totalPinBytes:compPinBytes
+ iosurfaceId:compId
+ pixelFormat:fmt
+ width:(uint32_t)planeWidth
+ height:(uint32_t)planeHeight
+ strideBytes:rotUbwcLayout.pixel_pitch
+ wantGpuReadOnly:NO
+ wantUbwc4:YES
+ outRc:&rootRc
+ outAliasConflict:nullptr];
+ if (compRoot && ((compRoot->_gpuAccessMask & 2u) != 0u)) {
+ const int32_t pairRc = nm_v2_link_scanout_address(
+ st->_dev, pageAlignedBase,
+ compRoot->_res.token_id, compRoot->_res.token_generation,
+ compRoot->_res.token_kind, compRoot->_res.token_flags,
+ (uint32_t)rotUbwcLayout.pixel_offset,
+ rotUbwcLayout.pixel_pitch,
+ rotUbwcLayout.flag_pitch,
+ (uint32_t)rotUbwcLayout.total_bo_bytes);
+ if (pairRc == NM_V2_OK) {
+ NmV2ResourceInfo compView{};
+ const int32_t cvRc = nm_v2_resource_create_view_with_layout(
+ st->_dev, compRoot->_res.token_id, compRoot->_res.token_generation,
+ compRoot->_res.token_kind, compRoot->_res.token_flags,
+ NM_RES_EXTERNAL_IOSURFACE, NM_LAYOUT_UBWC_4,
+ 0ULL, compRoot->_res.size_bytes, fmt,
+ (uint32_t)planeWidth, (uint32_t)planeHeight,
+ rotUbwcLayout.pixel_pitch, &compView);
+ if (cvRc == NM_V2_OK && compView.token_id != 0 &&
+ compView.gpu_va != 0ULL && (compView.gpu_va & 0x3FULL) == 0ULL) {
+ [st _attachUbwcAnchorSurface:iosurface toRoot:compRoot];
+ IOSurfaceSetValue(iosurface, CFSTR("Opd2404UbwcSurfId"),
+ (__bridge CFNumberRef)@((int64_t)compId));
+ root = compRoot;
+ physView = compView;
+ physLayout = NM_LAYOUT_UBWC_4;
+ physBpr = rotUbwcLayout.pixel_pitch;
+ effRotPhysRange = nm_v2_make_phys_range(
+ compId, 0ULL, compAddr, 0ULL, rotUbwcLayout.total_bo_bytes);
+ } else {
+ [st _releaseIoSurfaceRoot:compRoot];
+ }
+ } else {
+ [st _releaseIoSurfaceRoot:compRoot];
+ }
+ } else if (compRoot) {
+ [st _releaseIoSurfaceRoot:compRoot];
+ }
+ }
+ CFRelease(compSurf);
+ }
+ }
+ if (!root && rotFitsInPlace && (rotIsWs || rotNativePanel)) {
+ BOOL didTagRotUbwc4 = NO;
+ CFTypeRef taggedVal = IOSurfaceCopyValue(iosurface, CFSTR("Opd2404Ubwc4"));
+ const BOOL alreadyTagged = (taggedVal == kCFBooleanTrue);
+ if (taggedVal) CFRelease(taggedVal);
+ if (!alreadyTagged) {
+ if (IOSurfaceLock(iosurface, 0, nullptr) == kIOReturnSuccess) {
+ void *initBase = IOSurfaceGetBaseAddress(iosurface);
+ if (initBase && rotUbwcLayout.flag_total_bytes <= (uint64_t)allocSize) {
+ memset(initBase, 0x1F, (size_t)rotUbwcLayout.flag_total_bytes);
+ }
+ IOSurfaceUnlock(iosurface, 0, nullptr);
+ }
+ IOSurfaceSetValue(iosurface, CFSTR("Opd2404Ubwc4"), kCFBooleanTrue);
+ didTagRotUbwc4 = YES;
+ }
+ NMV2IoSurfaceRoot *ipRoot = [st _acquireIoSurfaceRootForDevice:(id<MTLDevice>)self
+ iosurface:iosurface
+ pageAlignedBase:pageAlignedBase
+ totalPinBytes:totalPinBytes
+ iosurfaceId:surfId
+ pixelFormat:fmt
+ width:(uint32_t)planeWidth
+ height:(uint32_t)planeHeight
+ strideBytes:rotUbwcLayout.pixel_pitch
+ wantGpuReadOnly:NO
+ wantUbwc4:YES
+ outRc:&rootRc
+ outAliasConflict:nullptr];
+ if (ipRoot && ((ipRoot->_gpuAccessMask & 2u) != 0u)) {
+ NmV2ResourceInfo ipView{};
+ const int32_t ivRc = nm_v2_resource_create_view_with_layout(
+ st->_dev, ipRoot->_res.token_id, ipRoot->_res.token_generation,
+ ipRoot->_res.token_kind, ipRoot->_res.token_flags,
+ NM_RES_EXTERNAL_IOSURFACE, NM_LAYOUT_UBWC_4,
+ 0ULL, ipRoot->_res.size_bytes, fmt,
+ (uint32_t)planeWidth, (uint32_t)planeHeight,
+ rotUbwcLayout.pixel_pitch, &ipView);
+ if (ivRc == NM_V2_OK && ipView.token_id != 0 &&
+ ipView.gpu_va != 0ULL && (ipView.gpu_va & 0x3FULL) == 0ULL) {
+ root = ipRoot;
+ physView = ipView;
+ physLayout = NM_LAYOUT_UBWC_4;
+ physBpr = rotUbwcLayout.pixel_pitch;
+ } else {
+ [st _releaseIoSurfaceRoot:ipRoot];
+ if (didTagRotUbwc4) IOSurfaceRemoveValue(iosurface, CFSTR("Opd2404Ubwc4"));
+ }
+ } else {
+ if (ipRoot) [st _releaseIoSurfaceRoot:ipRoot];
+ if (didTagRotUbwc4) IOSurfaceRemoveValue(iosurface, CFSTR("Opd2404Ubwc4"));
+ }
+ }
+ }
 
             if (!root) {
                 // Falling back to linear physical write: clear any prior UBWC4 companion tag.
@@ -43440,15 +43867,31 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
             }
 
             if (root && physView.token_id != 0 && physView.gpu_va != 0ULL) {
+                static const BOOL sDisableRotLogicalUbwc = []() -> BOOL {
+                    const char *e1 = getenv("NATIVE_METAL_DISABLE_GPU_ROT_LOGICAL_UBWC");
+                    const char *e2 = getenv("NATIVE_METAL_DISABLE_UBWC");
+                    return ((e1 && e1[0] != '\0' && e1[0] != '0') ||
+                            (e2 && e2[0] != '\0' && e2[0] != '0')) ? YES : NO;
+                }();
                 uint16_t logicalLayout = NM_LAYOUT_LINEAR;
                 uint64_t logicalBpr = (((uint64_t)desc.width * (uint64_t)p0Bpp) + 63ULL) & ~63ULL;
                 uint64_t alignedLogH = ((uint64_t)desc.height + 3ULL) & ~3ULL;
                 uint64_t logicalBytes = logicalBpr * alignedLogH;
                 uint64_t logicalLayerSize = 0ULL;
+                NmA740Ubwc4Layout logUbwc{};
                 NmA740Tiled63Layout logTiled{};
-                if (nm_a740_compute_tiled63_layout((uint32_t)desc.width, (uint32_t)desc.height, fmt,
-                                                   1u, 1u, &logTiled) == NM_EMIT_OK &&
-                    logTiled.total_bo_bytes > 0ULL) {
+                if (!sDisableRotLogicalUbwc &&
+                    desc.width >= NM_A740_UBWC_MIN_WIDTH && desc.height >= 16u &&
+                    nm_a740_compute_ubwc4_layout((uint32_t)desc.width, (uint32_t)desc.height, fmt,
+                                                 1u, 1u, 1u, &logUbwc) == NM_EMIT_OK &&
+                    logUbwc.total_bo_bytes > 0ULL && logUbwc.total_bo_bytes <= (32ULL << 20)) {
+                    logicalLayout = NM_LAYOUT_UBWC_4;
+                    logicalBpr = logUbwc.pixel_pitch;
+                    logicalBytes = logUbwc.total_bo_bytes;
+                    logicalLayerSize = 0ULL;
+                } else if (nm_a740_compute_tiled63_layout((uint32_t)desc.width, (uint32_t)desc.height, fmt,
+                                                          1u, 1u, &logTiled) == NM_EMIT_OK &&
+                           logTiled.total_bo_bytes > 0ULL) {
                     logicalLayout = NM_LAYOUT_TILED_6_3;
                     logicalBpr = logTiled.pixel_pitch;
                     logicalBytes = logTiled.total_bo_bytes;
@@ -43456,46 +43899,61 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
                 }
                 const uint64_t allocBytes = (logicalBytes + pageMask) & ~pageMask;
                 NmV2ResourceInfo logicalRes{};
-                uint64_t poolEpoch = 0ULL;
-                BOOL fromPool = [st _popOwnedBoForKind:NM_RES_TEXTURE_2D
-                                            allocBytes:allocBytes
-                                                layout:logicalLayout
-                                           pixelFormat:fmt
-                                                 width:(uint32_t)desc.width
-                                                height:(uint32_t)desc.height
-                                           strideBytes:(uint32_t)logicalBpr
-                                           sampleCount:1u
-                                               outInfo:&logicalRes
-                                              outEpoch:&poolEpoch];
+                BOOL fromPool = NO;
                 int32_t logRc = NM_V2_OK;
-                if (!fromPool) {
-                    logRc = nm_v2_resource_alloc_with_layout(
+                os_unfair_lock_lock(&root->_gpuRotLock);
+                if (root->_gpuRotLogicalRes.token_id != 0 &&
+                    root->_gpuRotLogicalW == (uint32_t)desc.width &&
+                    root->_gpuRotLogicalH == (uint32_t)desc.height &&
+                    root->_gpuRotLogicalFmt == (uint32_t)fmt &&
+                    root->_gpuRotLogicalLayout == (uint32_t)logicalLayout) {
+                    logicalRes = root->_gpuRotLogicalRes;
+                    fromPool = YES;
+                } else {
+                    if (root->_gpuRotLogicalRes.token_id != 0) {
+                        nm_v2_resource_destroy(st->_dev,
+                            root->_gpuRotLogicalRes.token_id,
+                            root->_gpuRotLogicalRes.token_generation,
+                            root->_gpuRotLogicalRes.token_kind,
+                            root->_gpuRotLogicalRes.token_flags);
+                        root->_gpuRotLogicalRes = NmV2ResourceInfo{};
+                    }
+                    logRc = nm_v2_resource_alloc_ex(
                         st->_dev, NM_RES_TEXTURE_2D, allocBytes, 4096u, fmt, logicalLayout,
                         (uint32_t)desc.width, (uint32_t)desc.height, (uint32_t)logicalBpr,
-                        0ULL, &logicalRes);
-                    if (logRc == NM_V2_OK) {
-                        poolEpoch = [st _currentOwnedBoPoolEpoch];
+                        0ULL, 0x23u, nullptr, &logicalRes);
+                    if (logRc != NM_V2_OK && logicalLayout == NM_LAYOUT_UBWC_4 &&
+                        nm_a740_compute_tiled63_layout((uint32_t)desc.width, (uint32_t)desc.height, fmt,
+                                                       1u, 1u, &logTiled) == NM_EMIT_OK &&
+                        logTiled.total_bo_bytes > 0ULL) {
+                        logicalLayout = NM_LAYOUT_TILED_6_3;
+                        logicalBpr = logTiled.pixel_pitch;
+                        logicalBytes = logTiled.total_bo_bytes;
+                        logicalLayerSize = logTiled.layer_size;
+                        const uint64_t fbAlloc = (logicalBytes + pageMask) & ~pageMask;
+                        logRc = nm_v2_resource_alloc_ex(
+                            st->_dev, NM_RES_TEXTURE_2D, fbAlloc, 4096u, fmt, logicalLayout,
+                            (uint32_t)desc.width, (uint32_t)desc.height, (uint32_t)logicalBpr,
+                            0ULL, 0x23u, nullptr, &logicalRes);
+                    }
+                    if (logRc == NM_V2_OK && logicalRes.token_id != 0 && logicalRes.gpu_va != 0ULL) {
+                        root->_gpuRotLogicalRes = logicalRes;
+                        root->_gpuRotLogicalW = (uint32_t)desc.width;
+                        root->_gpuRotLogicalH = (uint32_t)desc.height;
+                        root->_gpuRotLogicalStride = (uint32_t)logicalBpr;
+                        root->_gpuRotLogicalFmt = (uint32_t)fmt;
+                        root->_gpuRotLogicalLayout = (uint32_t)logicalLayout;
+                        root->_gpuRotLogicalBytes = logicalBytes;
                     }
                 }
+                os_unfair_lock_unlock(&root->_gpuRotLock);
                 if (logRc == NM_V2_OK && logicalRes.token_id != 0 && logicalRes.gpu_va != 0ULL) {
-                    static std::atomic<uint32_t> sGpuRotLogCnt{0};
-                    if (sGpuRotLogCnt.fetch_add(1u, std::memory_order_relaxed) < 8u) {
-                        nm_v2_diag_logf("rot_iosurf_gpu %lux%lu->%zux%zu bpr=%u lbpr=%llu rot=%lu mode=%u fmt=%u log=%u phys=%u pool=%d",
-                                        (unsigned long)desc.width, (unsigned long)desc.height,
-                                        planeWidth, planeHeight, physBpr,
-                                        (unsigned long long)logicalBpr,
-                                        (unsigned long)rawDescRot, (unsigned)p0RotMode,
-                                        (unsigned)fmt, (unsigned)logicalLayout, (unsigned)physLayout,
-                                        fromPool ? 1 : 0);
-                    }
                     st->_diagDirectIoSurfaceImports.fetch_add(1ULL, std::memory_order_relaxed);
                     NMV2Texture *tex = [[NMV2Texture alloc] init];
                     tex->_device = (id<MTLDevice>)self;
                     tex->_backendBox = st->_backendBox;
                     tex->_res = logicalRes;
-                    tex->_ownedPoolEpoch = poolEpoch;
-                    tex->_ownedPoolAllocBytes = (logicalRes.size_bytes >= allocBytes)
-                        ? logicalRes.size_bytes : allocBytes;
+                    tex->_gpuRotBorrowsRootLogical = YES;
                     tex->_iosurfaceRoot = root;
                     nm_v2_inherit_iosurface_root_vmobj(effRotPhysRange, root);
                     tex->_gpuRotPhysView = physView;
@@ -44452,15 +44910,19 @@ static NSData *nm_v2_mmap_read_file(const char *path) {
         return nil;
     }
     const size_t sz = (size_t)st.st_size;
-    struct statfs sfs{};
-    const bool roMount = (fstatfs(fd, &sfs) == 0 && (sfs.f_flags & MNT_RDONLY) != 0u);
-    if (roMount) {
+    constexpr size_t kMmapMinBytes = 64u * 1024u;
+    if (sz >= kMmapMinBytes) {
         void *mapped = mmap(nullptr, sz, PROT_READ, MAP_PRIVATE, fd, 0);
         close(fd);
-        if (mapped == MAP_FAILED || !mapped) return nil;
-        return [[NSData alloc] initWithBytesNoCopy:mapped length:sz deallocator:^(void *bytes, NSUInteger length) {
-            if (bytes && length > 0) (void)munmap(bytes, length);
-        }];
+        if (mapped != MAP_FAILED && mapped) {
+            if (sz >= (1u << 20)) {
+                (void)madvise(mapped, sz, MADV_SEQUENTIAL);
+            }
+            return [[NSData alloc] initWithBytesNoCopy:mapped length:sz deallocator:^(void *bytes, NSUInteger length) {
+                if (bytes && length > 0) (void)munmap(bytes, length);
+            }];
+        }
+        return nil;
     }
     NSMutableData *buf = [[NSMutableData alloc] initWithLength:sz];
     if (!buf) {
@@ -44492,13 +44954,22 @@ static NSData *nm_v2_mmap_read_file(const char *path) {
     if (!url.scheme && !url.host && !url.baseURL && [url.path hasPrefix:@"/"]) {
         url = [NSURL fileURLWithPath:url.path isDirectory:NO];
     }
-    NSData *data = [NSData dataWithContentsOfURL:url options:NSDataReadingMappedIfSafe error:error];
-    if (!data && url.isFileURL && url.path.length > 0) {
-        data = nm_v2_mmap_read_file(url.path.UTF8String);
-        if (data && error) *error = nil;
+    NSData *data = nil;
+    BOOL usedMmap = NO;
+    if (url.isFileURL && url.path.length > 0) {
+        data = nm_v2_mmap_read_file(url.path.fileSystemRepresentation);
+        usedMmap = (data != nil);
+    }
+    if (!data) {
+        data = [NSData dataWithContentsOfURL:url options:NSDataReadingMappedIfSafe error:error];
     }
     if (!data) return nil;
-    return [self _newLibraryFromMetallibNSData:data error:error];
+    id<MTLLibrary> lib = [self _newLibraryFromMetallibNSData:data error:error];
+    if (usedMmap && data.length >= (1u << 20) && data.bytes) {
+        (void)madvise((void *)data.bytes, data.length, MADV_RANDOM);
+        (void)madvise((void *)data.bytes, data.length, MADV_DONTNEED);
+    }
+    return lib;
 }
 
 - (id<MTLLibrary>)newLibraryWithFile:(NSString *)filepath error:(NSError **)error {
@@ -44506,13 +44977,18 @@ static NSData *nm_v2_mmap_read_file(const char *path) {
         if (error) *error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"metallib filepath is empty");
         return nil;
     }
-    NSData *data = [NSData dataWithContentsOfFile:filepath options:NSDataReadingMappedIfSafe error:error];
+    NSData *data = nm_v2_mmap_read_file(filepath.fileSystemRepresentation);
+    const BOOL usedMmap = (data != nil);
     if (!data) {
-        data = nm_v2_mmap_read_file(filepath.UTF8String);
-        if (data && error) *error = nil;
+        data = [NSData dataWithContentsOfFile:filepath options:NSDataReadingMappedIfSafe error:error];
     }
     if (!data) return nil;
-    return [self _newLibraryFromMetallibNSData:data error:error];
+    id<MTLLibrary> lib = [self _newLibraryFromMetallibNSData:data error:error];
+    if (usedMmap && data.length >= (1u << 20) && data.bytes) {
+        (void)madvise((void *)data.bytes, data.length, MADV_RANDOM);
+        (void)madvise((void *)data.bytes, data.length, MADV_DONTNEED);
+    }
+    return lib;
 }
 
 - (id<MTLLibrary>)newDefaultLibraryWithBundle:(NSBundle *)bundle error:(NSError **)error {
@@ -47020,24 +47496,28 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
 
 - (void)newComputePipelineStateWithDescriptor:(MTLComputePipelineDescriptor *)descriptor
                             completionHandler:(MTLNewComputePipelineStateCompletionHandler)completionHandler {
+    MTLComputePipelineDescriptor *descCopy = [descriptor copy];
+    MTLNewComputePipelineStateCompletionHandler handlerCopy = [completionHandler copy];
     nm_v2_dispatch_async_compile(^{
         NSError *err = nil;
-        id<MTLComputePipelineState> pso = [self newComputePipelineStateWithDescriptor:descriptor error:&err];
-        if (completionHandler) completionHandler(pso, err);
+        id<MTLComputePipelineState> pso = [self newComputePipelineStateWithDescriptor:descCopy error:&err];
+        if (handlerCopy) handlerCopy(pso, err);
     });
 }
 
 - (void)newComputePipelineStateWithDescriptor:(MTLComputePipelineDescriptor *)descriptor
                                       options:(MTLPipelineOption)options
                             completionHandler:(MTLNewComputePipelineStateWithReflectionCompletionHandler)completionHandler {
+    MTLComputePipelineDescriptor *descCopy = [descriptor copy];
+    MTLNewComputePipelineStateWithReflectionCompletionHandler handlerCopy = [completionHandler copy];
     nm_v2_dispatch_async_compile(^{
         NSError *err = nil;
         MTLComputePipelineReflection *refl = nil;
-        id<MTLComputePipelineState> pso = [self newComputePipelineStateWithDescriptor:descriptor
+        id<MTLComputePipelineState> pso = [self newComputePipelineStateWithDescriptor:descCopy
                                                                               options:options
                                                                            reflection:&refl
                                                                                 error:&err];
-        if (completionHandler) completionHandler(pso, refl, err);
+        if (handlerCopy) handlerCopy(pso, refl, err);
     });
 }
 
@@ -48537,24 +49017,28 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
 
 - (void)newRenderPipelineStateWithDescriptor:(MTLRenderPipelineDescriptor *)descriptor
                            completionHandler:(MTLNewRenderPipelineStateCompletionHandler)completionHandler {
+    MTLRenderPipelineDescriptor *descCopy = [descriptor copy];
+    MTLNewRenderPipelineStateCompletionHandler handlerCopy = [completionHandler copy];
     nm_v2_dispatch_async_compile(^{
         NSError *err = nil;
-        id<MTLRenderPipelineState> pso = [self newRenderPipelineStateWithDescriptor:descriptor error:&err];
-        if (completionHandler) completionHandler(pso, err);
+        id<MTLRenderPipelineState> pso = [self newRenderPipelineStateWithDescriptor:descCopy error:&err];
+        if (handlerCopy) handlerCopy(pso, err);
     });
 }
 
 - (void)newRenderPipelineStateWithDescriptor:(MTLRenderPipelineDescriptor *)descriptor
                                      options:(MTLPipelineOption)options
                            completionHandler:(MTLNewRenderPipelineStateWithReflectionCompletionHandler)completionHandler {
+    MTLRenderPipelineDescriptor *descCopy = [descriptor copy];
+    MTLNewRenderPipelineStateWithReflectionCompletionHandler handlerCopy = [completionHandler copy];
     nm_v2_dispatch_async_compile(^{
         NSError *err = nil;
         MTLRenderPipelineReflection *refl = nil;
-        id<MTLRenderPipelineState> pso = [self newRenderPipelineStateWithDescriptor:descriptor
+        id<MTLRenderPipelineState> pso = [self newRenderPipelineStateWithDescriptor:descCopy
                                                                             options:options
                                                                          reflection:&refl
                                                                               error:&err];
-        if (completionHandler) completionHandler(pso, refl, err);
+        if (handlerCopy) handlerCopy(pso, refl, err);
     });
 }
 

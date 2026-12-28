@@ -170,6 +170,16 @@ void sha256_bytes(const uint8_t *data, size_t len, uint8_t out[32]) {
 }
 
 const MtlbFunctionEntry *MtlbArchive::find_function(const std::string &name) const {
+    if (name_order.size() == functions.size() && !name_order.empty()) {
+        auto it = std::lower_bound(name_order.begin(), name_order.end(), name,
+                                   [this](uint32_t idx, const std::string &key) {
+                                       return functions[idx].name < key;
+                                   });
+        if (it != name_order.end() && functions[*it].name == name) {
+            return &functions[*it];
+        }
+        return nullptr;
+    }
     for (const auto &fn : functions) {
         if (fn.name == name) return &fn;
     }
@@ -493,6 +503,18 @@ bool parse_mtlb(const uint8_t *data, size_t size, bool verify_sha256,
 
         out.functions.push_back(std::move(fn));
     }
+
+    out.name_order.resize(out.functions.size());
+    for (uint32_t i = 0; i < out.functions.size(); ++i) {
+        out.name_order[i] = i;
+    }
+    std::sort(out.name_order.begin(), out.name_order.end(),
+              [&out](uint32_t a, uint32_t b) {
+                  if (out.functions[a].name != out.functions[b].name) {
+                      return out.functions[a].name < out.functions[b].name;
+                  }
+                  return a < b;
+              });
 
     return true;
 }
